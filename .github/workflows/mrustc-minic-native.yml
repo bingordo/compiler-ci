@@ -42,7 +42,7 @@ jobs:
           # Test the merged source-verified TypeId adapter (not the old mixed-global
           # branch) without changing compiler production history.
           # Manual dispatch can still select any explicit source_ref.
-          ref: ${{ inputs.source_ref || '6c3a848c6c60d6bcd78fbf597bc7c2c01961287d' }}
+          ref: ${{ inputs.source_ref || '69ecb52b824f8540c8341dcc06343d589072aaf1' }}
           path: compiler
           ssh-key: ${{ secrets.CI_KEY }}
           persist-credentials: false
@@ -620,6 +620,50 @@ jobs:
                   }.items():
                       if phrase in msg:
                           print("NATIVE_DETAIL="+tag,flush=True)
+                  # Inspect syntax mismatches from both drivers and the
+                  # checker, retaining only public tokens or coarse categories.
+                  def public_token(token):
+                      punctuation=set("(){}[];,:.*&+-/%<>!=~^|?")
+                      keywords=set("auto break case char const continue default do double else enum extern float for goto if inline int long register restrict return short signed sizeof static struct switch typedef union unsigned void volatile while _Atomic _Alignas _Alignof _Bool _Complex _Generic _Noreturn _Static_assert _Thread_local __asm__ __attribute__ __extension__ __typeof__ __typeof __auto_type __int128 __alignof__ __label__".split())
+                      if token in punctuation or token in keywords or token in {"...","->","++","--","&&","||","<<",">>","==","!=","<=",">="}:
+                          return token
+                      if re.fullmatch(r"[0-9][A-Za-z_0-9.]*",token):return "number"
+                      if token.startswith('"'):return "string"
+                      if token.startswith("'"):return "character"
+                      if re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*",token):
+                          if token.startswith("__"):
+                              for public_path in (Path("mrustc/src/trans/codegen_c.cpp"),Path(subprocess.check_output(["gcc","-print-file-name=include"],text=True).strip()),Path("/usr/include")):
+                                  try:
+                                      check=subprocess.run(["grep","-r","-l","-F","-w","--",token,str(public_path)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
+                                      if check.returncode==0:return token
+                                  except subprocess.TimeoutExpired:pass
+                              return "reserved-identifier"
+                          return "identifier"
+                      return "other"
+                  for label,report in reports.items():
+                      for expected,found in list(dict.fromkeys(re.findall(r"expected '([^'\n]*)', found '([^'\n]*)'",report)))[:8]:
+                          print(f"{label}_SYNTAX_EXPECTED={public_token(expected)} FOUND={public_token(found)}",flush=True)
+                  if i==0 and checked_rc!=0:
+                      # Get exact token location using the checker, not the
+                      # Cranelift lowering path which can stop before parsing
+                      # the offending declaration. Raw source stays private.
+                      pre=tmp/"checker-preprocessed.c"
+                      with pre.open("wb") as dst,(tmp/"checker-cpp.log").open("wb") as err:
+                          pp=subprocess.run(["gcc","-std=gnu11","-E","-P",str(src)],stdout=dst,stderr=err,timeout=180)
+                      if pp.returncode==0:
+                          rr=attempt([str(checker),"check","--cpp=none","-std=gnu11",str(pre)],tmp/"checker-raw.log",180)
+                          raw=(tmp/"checker-raw.log").read_text(errors="replace")
+                          loc=re.search(r":(\d+):(\d+): error\[(S[0-9]{4})\]",raw)
+                          print(f"CHECKER_RAW_EXIT={rr} LOCATED={int(loc is not None)}",flush=True)
+                          if loc:
+                              import itertools
+                              ln,col=map(int,loc.groups()[:2])
+                              with pre.open(errors="replace") as f:
+                                  row=next(itertools.islice(f,ln-1,ln),"")
+                              tokens=list(re.finditer(r'"(?:\\.|[^"\\])*"|[A-Za-z_][A-Za-z_0-9]*|[0-9][A-Za-z_0-9.]*|[^\s]',row))
+                              k=next((j for j,t in enumerate(tokens) if t.end()>=col),None)
+                              if k is not None:
+                                  print("CHECKER_SYNTAX_CONTEXT="+",".join(public_token(t.group()) for t in tokens[max(0,k-3):k+4]),flush=True)
                   # Emit only enumerated syntax tokens, never source identifiers or literals.
                   allowed = {";",",","(",")","{","}","[","]","*","=","...",":","__attribute__","__aligned__","__alignof__","__extension__","__asm__","__typeof__","typeof","_Atomic","_Alignas","_Alignof","_Static_assert","__atomic_load_n","__atomic_store_n","__int128","__float128","__builtin_va_list","__restrict","__restrict__","volatile","const","struct","union","enum","typedef","inline","int","char","void","long","short","unsigned","signed","float","double"}
                   m = re.search(r"expected '([^'\n]*)', found '([^'\n]*)'", msg)
