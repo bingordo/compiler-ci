@@ -1,0 +1,66 @@
+name: Intel iform helper closure reuse
+on:
+  pull_request:
+    paths: ['.github/workflows/verify-iform-helper-closure-reuse.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: ac29a204e29258e4a0c4e9333e181001ac815aa6
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: 3b1598b58d16649ae9d3cb3835c6b99054e7089c
+          path: baseline
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - name: Test candidate
+        working-directory: compiler
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "ac29a204e29258e4a0c4e9333e181001ac815aa6"
+          for suite in test_x86_iform_helper_dependencies.py test_x86_iform_proof_work_dag.py test_x86_isl_stdlib_definition_index.py test_x86_iform_batch_worklist.py; do
+            python3 -m unittest discover -s tools -p "$suite" -v
+          done
+      - name: Compare full reports and scaling
+        working-directory: compiler
+        run: |
+          set -euo pipefail
+          PYTHONPATH=tools python3 - <<'PY'
+          import importlib.util
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          from statistics import median
+          from time import perf_counter
+          from unittest.mock import patch
+          from test_x86_iform_helper_dependencies import form, op
+          import x86_iform_helper_dependencies as new
+          spec=importlib.util.spec_from_file_location("old_helper", "../baseline/tools/x86_iform_helper_dependencies.py")
+          old=importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(old)
+          with TemporaryDirectory() as tmp:
+              root=Path(tmp)
+              for count in (100,1000,4000):
+                  (root/"A.xml").write_text("<instruction><iform-group>"+"".join(form(f"F{i}",("Instr_H0",)) for i in range(count))+"</iform-group>"+"".join(op(f"H{i}", "let out := x;", (f"Instr_H{i+1}",) if i<31 else ("Instr_H0","External")) for i in range(32))+"</instruction>")
+                  with patch.object(new,"_dependency_closure",wraps=new._dependency_closure) as walk:
+                      assert old.build(root)==new.build(root)
+                      assert walk.call_count==1
+                  times=[[],[]]
+                  for _ in range(3):
+                      for mod,samples in zip((old,new),times):
+                          start=perf_counter()
+                          mod.build(root)
+                          samples.append(perf_counter()-start)
+                  a,b=map(median,times)
+                  print(f"HELPER_SCALE forms={count} old={a:.6f} new={b:.6f} speedup={a/b:.2f}")
+          print("HELPER_CLOSURE_EXACT_REPORT_PARITY_OK")
+          PY
