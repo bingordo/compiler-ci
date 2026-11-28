@@ -15,7 +15,7 @@ jobs:
   compile-time:
     if: github.head_ref == 'bench/large-csmith-compile-time' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
@@ -23,7 +23,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: bingordo/compiler
-          ref: d457121e5e6c0d5ac36f1e36b2c8f97cee14d55d
+          ref: 3c2754759b877202014dacab7717af7075e11e65
           path: compiler
           ssh-key: ${{ secrets.CI_KEY }}
           persist-credentials: false
@@ -35,7 +35,6 @@ jobs:
           # The preserved .i files are already preprocessed. No Csmith
           # installation or package repository refresh is needed.
           gcc --version > "$RUNNER_TEMP/csmith-bench/gcc.txt"
-          command -v perf
           python3 - <<'PY'
           from pathlib import Path
           p=Path("compiler/tools/mini-c-driver/Cargo.toml")
@@ -43,11 +42,6 @@ jobs:
           old="ssh://git@github.com/bingordo/mini-c.git"
           p.write_text(text.replace(old,"https://github.com/bingordo/mini-c.git"))
           PY
-      - name: Check profiler availability
-        run: |
-          set -euo pipefail
-          perf --version
-          sudo perf record -e cpu-clock:u -o /tmp/csmith-perf-probe.data -- sleep 0.1
       - uses: actions/download-artifact@v4
         with:
           name: large-csmith-compile-time
@@ -58,15 +52,12 @@ jobs:
         with:
           workspaces: compiler/tools/mini-c-driver -> target
           key: mini-c-release-csmith-profile-v1
-      - name: Build production native driver in release mode with profiling symbols
-        env:
-          CARGO_PROFILE_RELEASE_DEBUG: '1'
-          RUSTFLAGS: '-C force-frame-pointers=yes'
+      - name: Build production native driver in release mode
         run: |
           set -euo pipefail
           cargo build --release --manifest-path compiler/tools/mini-c-driver/Cargo.toml -p compiler-mini-c --bin compiler-mini-c 2>&1 | tee "$RUNNER_TEMP/csmith-bench/build.log"
           sha256sum compiler/tools/mini-c-driver/target/release/compiler-mini-c > "$RUNNER_TEMP/csmith-bench/driver-sha256"
-      - name: Profile exact Csmith inputs with a bounded CPU-clock sample
+      - name: Compare exact Csmith inputs against GCC
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/csmith-bench"
@@ -85,38 +76,55 @@ jobs:
           PY
           lscpu > "$out/host.txt"
           bin="$PWD/compiler/tools/mini-c-driver/target/release/compiler-mini-c"
-          # Short strict-mode probe, not a timing comparison.
-          set +e
-          timeout --kill-after=5s 20s "$bin" "$out/case-1001.i" --emit obj -o "$out/strict.o" > "$out/strict.log" 2>&1
-          strict_status=$?
-          set -e
-          echo "STRICT_EXIT $strict_status"
-          head -c 4000 "$out/strict.log"
+          export LC_ALL=C
           for seed in 1001 1002; do
-            p="$out/profile-$seed"
-            rm -f "$p.o"
-            set +e
-            sudo perf record -e cpu-clock:u -F 99 -g --call-graph fp -o "$p.data" -- timeout --kill-after=5s 180s "$bin" "$out/case-$seed.i" --emit obj -o "$p.o" --omit-unreferenced-static-bodies > "$p.log" 2>&1
-            status=$?
-            set -e
-            echo "PROFILE_EXIT $seed $status"
-            head -c 4000 "$p.log"
-            if [ "$status" = 0 ]; then
-              gcc -O2 -w "$out/case-$seed.i" -o "$p.gcc"
-              gcc "$p.o" -o "$p.exe"
-              timeout 20s "$p.gcc" > "$p.gcc.checksum"
-              timeout 20s "$p.exe" > "$p.native.checksum"
-              cmp "$p.gcc.checksum" "$p.native.checksum" && echo "CHECKSUM_MATCH $seed"
-            fi
-            sudo chmod a+r "$p.data"
-            perf report -i "$p.data" --stdio --call-graph none --no-children --sort comm,dso,symbol --percent-limit 0.3 > "$p-self.txt"
-            perf report -i "$p.data" --stdio --call-graph none --children --sort comm,dso,symbol --percent-limit 1 > "$p-inclusive.txt"
-            perf script -i "$p.data" > "$p-stacks.txt"
-            echo "SELF_PROFILE $seed"
-            head -70 "$p-self.txt"
-            echo "INCLUSIVE_PROFILE $seed"
-            head -90 "$p-inclusive.txt"
+            for round in 1 2 3; do
+              modes=(gcc-O0 gcc-O2 gcc-O3 native native-omit)
+              for ((i=0;i<5;i++)); do
+                mode=${modes[$(((i+round-1)%5))]}
+                p="$out/$seed-$mode-$round"
+                case "$mode" in
+                  gcc-*) cmd=(gcc -std=c99 -w "-${mode#gcc-}" -c "$out/case-$seed.i" -o "$p.o");;
+                  native) cmd=("$bin" "$out/case-$seed.i" --emit obj -o "$p.o");;
+                  native-omit) cmd=("$bin" "$out/case-$seed.i" --emit obj -o "$p.o" --omit-unreferenced-static-bodies);;
+                esac
+                set +e
+                /usr/bin/time -o "$p.time" -f '%e %U %S %M' timeout --kill-after=5s 360s "${cmd[@]}" > "$p.log" 2>&1
+                status=$?
+                set -e
+                echo "$status" > "$p.status"
+                echo "SAMPLE $seed $mode $round status=$status $(tail -1 "$p.time")"
+                if [ "$status" = 0 ]; then
+                  stat -c %s "$p.o" > "$p.size"
+                  gcc "$p.o" -o "$p.exe"
+                  timeout 20s "$p.exe" > "$p.checksum"
+                else
+                  head -c 2000 "$p.log"
+                fi
+              done
+            done
+            for mode in gcc-O0 gcc-O2 gcc-O3 native native-omit; do
+              for round in 1 2 3; do
+                p="$out/$seed-$mode-$round"
+                if [ -f "$p.checksum" ]; then
+                  cmp "$out/$seed-gcc-O2-1.checksum" "$p.checksum"
+                  echo "CHECKSUM_MATCH $seed $mode $round"
+                fi
+              done
+            done
           done
+          python3 - "$out" <<'PY'
+          import pathlib, statistics, sys
+          out = pathlib.Path(sys.argv[1])
+          for seed in (1001, 1002):
+              for mode in ("gcc-O0", "gcc-O2", "gcc-O3", "native", "native-omit"):
+                  files = [out / f"{seed}-{mode}-{r}" for r in (1,2,3)]
+                  if all(p.with_suffix(".status").read_text().strip() == "0" and p.with_suffix(".checksum").exists() for p in files):
+                      rows = [list(map(float,p.with_suffix(".time").read_text().splitlines()[-1].split())) for p in files]
+                      print("MEDIAN", seed, mode, "wall", statistics.median(r[0] for r in rows), "cpu", statistics.median(r[1]+r[2] for r in rows), "rss_kib", statistics.median(r[3] for r in rows), "object_bytes", statistics.median(int(p.with_suffix(".size").read_text()) for p in files))
+                  else:
+                      print("INCOMPLETE", seed, mode)
+          PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
