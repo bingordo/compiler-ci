@@ -1,0 +1,55 @@
+name: Intel proof report streaming
+on:
+  pull_request:
+    paths: ['.github/workflows/verify-intel-report-streaming.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: 32e9dc59693ef00bdd1ae61e9e2cf198f9c82d2b
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: ded22ff9a4a1dc9fb4d7885fea210539f4444fca
+          path: baseline
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - name: Test candidate
+        working-directory: compiler
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "32e9dc59693ef00bdd1ae61e9e2cf198f9c82d2b"
+          for suite in test_x86_report_json.py test_x86_g10_catalog_census.py test_x86_g10_source_operand_shapes.py test_x86_iform_batch_worklist.py test_x86_iform_helper_dependencies.py test_x86_iform_proof_work_dag.py test_x86_isl_stdlib_definition_index.py; do
+            python3 -m unittest discover -s tools -p "$suite" -v
+          done
+      - name: Benchmark full planner CLI and compare exact bytes
+        working-directory: compiler
+        run: |
+          set -euo pipefail
+          PYTHONPATH=tools python3 - <<'PY'
+          import json
+          from pathlib import Path
+          from test_x86_iform_proof_work_dag import sample,digest
+          for count in (1000,10000,30000):
+              index=sample()
+              template=index["forms"][0]
+              index["forms"]=[dict(template,form_id=digest(("form",i)),source_iform=f"F{i}",source_iform_sha256=digest(("source",i)),source_dependency_cache_key=digest(("dep",i))) for i in range(count)]
+              Path(f"/tmp/index-{count}.json").write_text(json.dumps(index))
+          PY
+          for n in 1000 10000 30000; do
+            /usr/bin/time -f "BASELINE forms=$n elapsed=%e rss_kib=%M" python3 ../baseline/tools/x86_iform_proof_work_dag.py --dependency-index "/tmp/index-$n.json" --out /tmp/baseline-report.json
+            /usr/bin/time -f "CANDIDATE forms=$n elapsed=%e rss_kib=%M" python3 tools/x86_iform_proof_work_dag.py --dependency-index "/tmp/index-$n.json" --out /tmp/candidate-report.json
+            cmp /tmp/baseline-report.json /tmp/candidate-report.json
+            wc -c /tmp/candidate-report.json
+            rm /tmp/{baseline,candidate}-report.json
+          done
+          echo PROOF_REPORT_EXACT_PARITY_OK
