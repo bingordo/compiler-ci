@@ -1,0 +1,64 @@
+name: Intel helper single source pass
+on:
+  pull_request:
+    paths: ['.github/workflows/verify-intel-helper-source-pass.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: 91226b8a649ad6b368a87ff201f1b816cf0b7c81
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: 731ca09ee454237d4a1544671f51a809ce291db3
+          path: baseline
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - name: Test candidate and inspect callers
+        working-directory: compiler
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "91226b8a649ad6b368a87ff201f1b816cf0b7c81"
+          for suite in test_x86_g10_catalog_census.py test_x86_g10_source_operand_shapes.py test_x86_iform_batch_worklist.py test_x86_iform_helper_dependencies.py test_x86_iform_proof_work_dag.py test_x86_isl_stdlib_definition_index.py; do
+            python3 -m unittest discover -s tools -p "$suite" -v
+          done
+          git grep -n 'from x86_iform_helper_dependencies import' -- tools
+      - name: Compare complete independent source builds and timing
+        working-directory: compiler
+        run: |
+          set -euo pipefail
+          PYTHONPATH=tools python3 - <<'PY'
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          from statistics import median
+          from time import perf_counter
+          import os, subprocess, sys
+          from test_x86_iform_helper_dependencies import form, op
+          program = 'import json,sys; from x86_iform_helper_dependencies import build; print(json.dumps(build(sys.argv[1]),sort_keys=True))'
+          with TemporaryDirectory() as tmp:
+              root=Path(tmp)
+              for count in (100,1000,4000):
+                  (root/"A.xml").write_text("<instruction><iform-group>"+"".join(form(f"F{i}",("Instr_H0",)) for i in range(count))+form("DUP",("Instr_H0",))*2+"</iform-group>"+"".join(op(f"H{i}", "let out := x;", (f"Instr_H{i+1}",) if i<31 else ("Instr_H0","External")) for i in range(32))+"</instruction>")
+                  (root/"B.xml").write_text("<instruction>"+op("Unreferenced","let out := x;")+"</instruction>")
+                  times=[[],[]]
+                  results=[]
+                  for _ in range(3):
+                      pair=[]
+                      for directory,samples in zip(("../baseline/tools","tools"),times):
+                          start=perf_counter()
+                          pair.append(subprocess.check_output([sys.executable,"-c",program,str(root)],env={**os.environ,"PYTHONPATH":directory}))
+                          samples.append(perf_counter()-start)
+                      assert pair[0]==pair[1]
+                  a,b=map(median,times)
+                  print(f"SOURCE_PASS_SCALE forms={count} old={a:.6f} new={b:.6f} speedup={a/b:.2f}")
+          print("INTEL_HELPER_SOURCE_EXACT_PARITY_OK")
+          PY
