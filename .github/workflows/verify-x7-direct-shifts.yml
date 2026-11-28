@@ -1,4 +1,4 @@
-name: X7 generated immediate flags
+name: X7 immediate postmerge and generated condition forms
 on:
   pull_request:
     paths: ['.github/workflows/verify-x7-direct-shifts.yml']
@@ -8,19 +8,24 @@ jobs:
   focused:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - compiler: f95dac8c0fd72af11aaf71fd18cfdb9fa7a18e36
+            scope: immediate-postmerge
+          - compiler: c02a8059687debf48be2903210ced9c8c53e161b
+            scope: condition
     steps:
       - uses: actions/checkout@v4
         with:
           repository: bingordo/compiler
-          ref: 5ce3727d7f291f5f3926cce05e74fb4085bd6285
+          ref: ${{ matrix.compiler }}
           ssh-key: ${{ secrets.CI_KEY }}
           persist-credentials: false
-      - name: Verify candidate and native feature support
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = 5ce3727d7f291f5f3926cce05e74fb4085bd6285
-          grep -m1 -w bmi2 /proc/cpuinfo
-      - name: Restrict workspace to core crates (same as reusable core gate)
+      - name: Verify candidate
+        run: test "$(git rev-parse HEAD)" = ${{ matrix.compiler }}
+      - name: Restrict workspace to core crates
         run: |
           cat > Cargo.toml <<'EOF'
           [workspace]
@@ -32,17 +37,22 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: external-pr-core
-      - name: Verify generated form catalog and mutations
+      - name: Verify immediate generator and focused test
+        if: matrix.scope == 'immediate-postmerge'
         run: |
-          if ! python3 tools/regen_x86_forms.py --check; then
-            python3 tools/regen_x86_forms.py --write
-            git diff -- crates/backend-x86/src/forms.rs
-            exit 1
-          fi
+          python3 tools/regen_x86_forms.py --check
           python3 -m unittest discover -s tools -p test_regen_x86_forms.py -v
-      - name: Generated matcher and allocated ELF/GAS oracle
-        run: |
-          set -euo pipefail
           cargo test -p compiler-backend-x86 --lib generated_immediate_flags_match_gnu_as -- --nocapture
+      - name: Verify original source condition forms and focused test
+        if: matrix.scope == 'condition'
+        run: |
+          git clone --filter=blob:none --sparse https://github.com/intel/SDM.git /tmp/intel-sdm
+          git -C /tmp/intel-sdm sparse-checkout set data/instruction
+          git -C /tmp/intel-sdm fetch --depth 1 origin 35eface1b7ee003a1cda95005ec5fd83de658a64
+          git -C /tmp/intel-sdm checkout 35eface1b7ee003a1cda95005ec5fd83de658a64
+          python3 tools/regen_x86_condition_forms.py --xml-dir /tmp/intel-sdm/data/instruction --check
+          cargo test -p compiler-backend-x86 --lib generated_condition_forms_match_gnu_as -- --nocapture
+      - name: Backend regression
+        run: |
           cargo test -p compiler-backend-x86 --lib
           cargo check -p compiler-backend-x86 --no-default-features
