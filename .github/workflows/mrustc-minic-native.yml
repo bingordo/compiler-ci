@@ -340,6 +340,10 @@ jobs:
           set -euo pipefail
           cargo build --release --manifest-path mini-c-compat/Cargo.toml -p mini-c-cranelift --no-default-features
 
+      - name: Build standalone Mini-C checker for stage isolation
+        shell: bash
+        run: cargo build --release --manifest-path mini-c-compat/Cargo.toml -p mini-c --no-default-features
+
       # Reuse the exact candidate and release build; do not regenerate C for
       # each public regression. Keep this result independent of replay.
       - name: Focused public atomic and aggregate member regressions
@@ -348,10 +352,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --release --manifest-path mini-c-compat/Cargo.toml -p mini-c-sema --lib scalar_gnu_atomic_address_buffers_use_checked_scalar_operations
-          cargo test --release --manifest-path mini-c-compat/Cargo.toml -p mini-c-sema --lib runtime_atomic_orders_strengthen_without_dropping_evaluation
-          cargo test --release --manifest-path mini-c-compat/Cargo.toml -p mini-c-sema --lib scalar_members_of_aggregate_calls_are_values_not_lvalues
-          cargo test --release --manifest-path mini-c-compat/Cargo.toml -p mini-c-sema --lib defined_internal_builtin_named_helpers_use_checked_calls
+          cargo test --release --manifest-path mini-c-compat/Cargo.toml -p mini-c-sema --lib
           cargo test --release --manifest-path compiler/tools/mini-c-driver/Cargo.toml --test gnu_atomic_address
 
       - name: Attempt real generated C with production Mini-C and independent GCC
@@ -365,6 +366,8 @@ jobs:
           driver=Path("compiler/tools/mini-c-driver/target/release/compiler-mini-c").resolve()
           assert driver.is_file()
           clif=Path("mini-c-compat/target/release/mini-c-cranelift").resolve()
+          checker=Path("mini-c-compat/target/release/mini-c").resolve()
+          assert checker.is_file()
           units=sorted((p for p in root.rglob("*.c") if p.is_file() and p.stat().st_size),key=lambda p:p.stat().st_size)
           assert units
           def attempt(cmd, log, seconds):
@@ -381,6 +384,16 @@ jobs:
                   gcc=attempt(["gcc","-std=gnu11","-fsyntax-only",str(src)],tmp/"gcc.log",180)
                   out=tmp/f"native{i}.o"
                   rc=attempt([str(driver),str(src),"--emit","obj","-o",str(out)],tmp/"native.log",300)
+                  # Separate frontend acceptance from either backend. Start
+                  # with the small seed; the large unit needs independent
+                  # memory/resource investigation rather than another long pass.
+                  checked_msg=""
+                  if i==0:
+                      checked_rc=attempt([str(checker),"check","--cpp=cc","-std=gnu11","--max-errors=8",str(src)],tmp/"checked.log",180)
+                      checked_msg=(tmp/"checked.log").read_text(errors="replace")
+                      checked_ids=sorted(set(re.findall(r'\b[PLST][0-9]{4}\b',checked_msg)))
+                      print(f"CHECKER_SAMPLE={i} EXIT={checked_rc} DIAG_IDS="+",".join(checked_ids),flush=True)
+                  cmsg=""
                   # Compare the reference backend using the very same generated input.
                   if clif.is_file():
                       clif_out=tmp/f"clif{i}.o"
@@ -459,34 +472,68 @@ jobs:
                                   pass
                       print("NATIVE_UNSUPPORTED_BUILTIN="+(name if verified else "other"),flush=True)
 
-                  # Resolve errors to immutable compiler source locations by
-                  # matching compiler-owned diagnostic literals privately.
-                  # Report only known component IDs, hashed relative paths,
-                  # and line numbers; no message or private source is copied.
-                  if rc!=0 and msg:
-                      import hashlib
-                      matches=[]
-                      components={"syntax":Path("mini-c-compat/crates/syntax/src"),
-                                  "sema":Path("mini-c-compat/crates/sema/src"),
-                                  "native":Path("compiler/tools/mini-c-driver/src"),
-                                  "ir":Path("compiler/crates/ir/src"),
-                                  "backend":Path("compiler/crates/backend/src"),
-                                  "x86":Path("compiler/crates/backend-x86/src")}
-                      for component,directory in components.items():
-                          for path in directory.rglob("*.rs"):
-                              for line_no,line in enumerate(path.read_text(errors="replace").splitlines(),1):
-                                  for lit in re.findall(r'"((?:\\.|[^"\\])*)"',line):
-                                      # Format arguments are not diagnostic text.
-                                      pieces=re.split(r"\{[^{}]*\}",lit)
-                                      pieces=[part for part in pieces if len(part.strip())>=15]
-                                      if pieces and all(part in msg for part in pieces):
-                                          score=sum(len(part) for part in pieces)
-                                          if score>=20:
-                                              rel=str(path.relative_to(directory))
-                                              matches.append((score,component,hashlib.sha256(rel.encode()).hexdigest()[:12],line_no))
-                      for score,component,file_id,line_no in sorted(set(matches),reverse=True)[:8]:
-                          print(f"NATIVE_DIAGNOSTIC_SITE={component}:{file_id}:{line_no} MATCH_LENGTH={score}",flush=True)
-                      print("NATIVE_MESSAGE_BYTES="+str(len(msg.encode())),flush=True)
+                  # Match diagnostic templates, not interpolated private
+                  # values. Include both frontend and backend sources and
+                  # report only immutable component/path IDs and line numbers.
+                  # Short fixed fragments (e.g. "unknown ...") are useful when
+                  # the previous long-literal matcher reports no site.
+                  import hashlib
+                  components={"syntax":Path("mini-c-compat/crates/syntax/src"),
+                              "sema":Path("mini-c-compat/crates/sema/src"),
+                              "cpp":Path("mini-c-compat/crates/preprocess/src"),
+                              "checker":Path("mini-c-compat/crates/cli/src"),
+                              "clif":Path("mini-c-compat/crates/cranelift/src"),
+                              "native":Path("compiler/tools/mini-c-driver/src"),
+                              "ir":Path("compiler/crates/ir/src"),
+                              "opt":Path("compiler/crates/opt/src"),
+                              "backend":Path("compiler/crates/backend/src"),
+                              "x86":Path("compiler/crates/backend-x86/src")}
+                  reports={"NATIVE":msg if rc else "",
+                           "CLIF":cmsg if clif.is_file() and crc else "",
+                           "CHECKER":checked_msg}
+                  hits={label:[] for label in reports}
+                  for component,directory in components.items():
+                      for path in directory.rglob("*.rs"):
+                          rel=str(path.relative_to(directory))
+                          fid=hashlib.sha256(rel.encode()).hexdigest()[:12]
+                          for line_no,line in enumerate(path.read_text(errors="replace").splitlines(),1):
+                              for lit in re.findall(r'"((?:\\.|[^"\\])*)"',line):
+                                  parts=re.split(r"\{[^{}]*\}",lit)
+                                  fixed=[p for p in parts if len(p.strip())>=4]
+                                  score=sum(len(p) for p in fixed)
+                                  if score<12 or not any(c.isalpha() for p in fixed for c in p):
+                                      continue
+                                  for label,report in reports.items():
+                                      if not report:continue
+                                      # Enforce ordering within one diagnostic line.
+                                      for row in report.splitlines()[:24]:
+                                          pos=0
+                                          for part in fixed:
+                                              at=row.find(part,pos)
+                                              if at<0:break
+                                              pos=at+len(part)
+                                          else:
+                                              hits[label].append((score,component,fid,line_no))
+                                              break
+                  for label,matches in hits.items():
+                      if not reports[label]:continue
+                      for score,component,fid,line_no in sorted(set(matches),reverse=True)[:12]:
+                          print(f"{label}_DIAGNOSTIC_SITE={component}:{fid}:{line_no} MATCH_LENGTH={score}",flush=True)
+                      print(f"{label}_MESSAGE_BYTES="+str(len(reports[label].encode())),flush=True)
+                      # Classify error envelopes without printing paths,
+                      # messages, source tokens or captured private text.
+                      for tag,pattern in {
+                          "coded":r"error\[[A-Z][0-9]{4}\]",
+                          "io":r"No such file or directory|Permission denied|os error",
+                          "resource":r"out of memory|allocat(?:ion|e)|stack overflow|too large|exceeds|killed",
+                          "panic":r"panicked|internal compiler error",
+                          "unknown_name":r"unknown (?:name|identifier|symbol|function|local|global)|undeclared",
+                          "conversion":r"convert|conversion|incompatible|mismatch",
+                          "linkage":r"linkage|redeclara|definition|duplicate",
+                          "lowering":r"lowering|not supported|unsupported|not implemented",
+                      }.items():
+                          if re.search(pattern,reports[label],re.I):
+                              print(f"{label}_ENVELOPE={tag}",flush=True)
 
                   # Check public headers independently using the same native driver.
                   # These contain no private source; only stable categories are reported.
