@@ -1,0 +1,68 @@
+name: Arm residual source census single scan
+on:
+  pull_request:
+    paths: ['.github/workflows/verify-arm-residual-census-scan.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: 2d21b0a88d1310a632f39c80acf3235fda5cbdbb
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: e907394b5a262b088ce11fef04df65af014cddc4
+          path: baseline
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - name: Test candidate
+        working-directory: compiler
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "2d21b0a88d1310a632f39c80acf3235fda5cbdbb"
+          python3 -m unittest discover -s tools -p test_aarch64_a32_residual_census.py -v
+          python3 -m unittest discover -s tools -p test_aarch64_a32_helper_ownership.py -v
+      - name: Compare exact outputs and timings
+        working-directory: compiler
+        run: |
+          set -euo pipefail
+          PYTHONPATH=tools python3 - <<'PY'
+          import importlib.util, random
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          from statistics import median
+          from time import perf_counter
+          import aarch64_a32_residual_census as new
+          spec = importlib.util.spec_from_file_location("old_census", "../baseline/tools/aarch64_a32_residual_census.py")
+          old = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(old)
+          symbols = ["A", "AA", "B", "BB", "Missing", "MissingValue", "X1", "_X"]
+          rng = random.Random(42)
+          with TemporaryDirectory() as tmp:
+              path = Path(tmp)/"features.asl"
+              alphabet = symbols + ["éAé", "AAA", "XA", "X1x", "foo", "1A", "+", "func", "var", "readonly", "あ", "\u2028"]
+              path.write_text("\n".join(" ".join(rng.choices(alphabet,k=20)) for _ in range(500)),encoding="utf-8")
+              for names in ([], symbols[:1], symbols, symbols[::-1]):
+                  assert old.source_census(names,{"features.asl":path}) == new.source_census(names,{"features.asl":path})
+              path.write_text(("func OrdinaryHelper(x: bits(64)) => bits(64);\n"*999 + "func A(AA) + B + BB + Missing + MissingValue + X1 + _X\n")*120)
+              for names in (symbols[:1],symbols):
+                  args = (names,{"features.asl":path})
+                  assert old.source_census(*args) == new.source_census(*args)
+                  times = [[],[]]
+                  for _ in range(3):
+                      for mod,samples in zip((old,new),times):
+                          start=perf_counter()
+                          mod.source_census(*args)
+                          samples.append(perf_counter()-start)
+                  a,b=map(median,times)
+                  print(f"RESIDUAL_SCALE names={len(names)} old={a:.6f} new={b:.6f} speedup={a/b:.2f}")
+          print("RESIDUAL_CENSUS_EXACT_PARITY_OK")
+          PY
