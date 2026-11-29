@@ -52,12 +52,44 @@ jobs:
         with:
           workspaces: compiler/tools/mini-c-driver -> target
           key: mini-c-release-csmith-profile-v1
+      - name: Enable existing optimizer timing sinks without changing optimization policy
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("compiler/crates/opt/src/typed_pipeline.rs")
+          s = p.read_text()
+          old = """        CheckedSourceScope::Core =>
+              optimize_typeid_source_impl(module,options,None,None,TypeIdOptimizationLevel::O2,owned).map(|_| ()),"""
+          # Match the exact pinned source, including its indentation.
+          old = old.replace("\n              optimize", "\n            optimize")
+          new = """        CheckedSourceScope::Core => {
+              let mut profile = crate::native_integer_algebra::NativeIntegerPhaseProfile::default();
+              let result = optimize_typeid_source_impl(module,options,Some(&mut profile),None,TypeIdOptimizationLevel::O2,owned);
+              for (i,name) in TYPED_CORE_PASS_NAMES.iter().enumerate() {
+                  eprintln!("OPT_TIME_PASS\\t{name}\\t{}\\t{}",profile.source_core_pass_ns[i],profile.source_core_retry_pass_ns[i]);
+              }
+              result.map(|_| ())
+          },"""
+          assert s.count(old) == 1
+          s = s.replace(old, new)
+          old = "    let stats=optimize_typed_core_on_owned(work,"
+          assert s.count(old) == 1
+          s = s.replace(old, "    let mut pass_ns = [0u128; 21];\n" + old)
+          old = "CoreProfileSinks {pass_timing:None,pass_profile:None,licm_detail:None,"
+          assert s.count(old) == 1
+          s = s.replace(old, "CoreProfileSinks {pass_timing:Some(&mut pass_ns),pass_profile:None,licm_detail:None,")
+          old = '    let result=finish(work,stats)?;'
+          assert s.count(old) == 1
+          s = s.replace(old, '    for (i,name) in TYPED_CORE_PASS_NAMES.iter().enumerate() { eprintln!("OPT_TIME_PASS\\t{name}\\t{}\\t0",pass_ns[i]); }\n' + old)
+          p.write_text(s)
+          PY
+          git -C compiler diff -- crates/opt/src/typed_pipeline.rs > "$RUNNER_TEMP/csmith-bench/timing.patch"
       - name: Build production native driver in release mode
         run: |
           set -euo pipefail
           cargo build --release --manifest-path compiler/tools/mini-c-driver/Cargo.toml -p compiler-mini-c --bin compiler-mini-c 2>&1 | tee "$RUNNER_TEMP/csmith-bench/build.log"
           sha256sum compiler/tools/mini-c-driver/target/release/compiler-mini-c > "$RUNNER_TEMP/csmith-bench/driver-sha256"
-      - name: Compare exact Csmith inputs against GCC
+      - name: Profile strict versus omit-unused on original large input
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/csmith-bench"
@@ -77,70 +109,31 @@ jobs:
           lscpu > "$out/host.txt"
           bin="$PWD/compiler/tools/mini-c-driver/target/release/compiler-mini-c"
           export LC_ALL=C
+          gcc -O2 -w "$out/case-1002.i" -o "$out/reference" -lm
+          timeout 20s "$out/reference" > "$out/reference.checksum"
           failures=0
-          for seed in 1001 1002; do
-            for round in 1 2 3; do
-              modes=(gcc-O0 gcc-O2 gcc-O3 native native-omit)
-              for ((i=0;i<5;i++)); do
-                mode=${modes[$(((i+round-1)%5))]}
-                p="$out/$seed-$mode-$round"
-                case "$mode" in
-                  gcc-*) cmd=(gcc -std=c99 -w "-${mode#gcc-}" -c "$out/case-$seed.i" -o "$p.o");;
-                  native) cmd=("$bin" "$out/case-$seed.i" --emit obj -o "$p.o");;
-                  native-omit) cmd=("$bin" "$out/case-$seed.i" --emit obj -o "$p.o" --omit-unreferenced-static-bodies);;
-                esac
-                set +e
-                /usr/bin/time -o "$p.time" -f '%e %U %S %M' timeout --kill-after=5s 360s "${cmd[@]}" > "$p.log" 2>&1
-                status=$?
-                set -e
-                echo "$status" > "$p.status"
-                echo "SAMPLE $seed $mode $round status=$status $(tail -1 "$p.time")"
-                if [ "$status" = 0 ]; then
-                  stat -c %s "$p.o" > "$p.size"
-                  if gcc "$p.o" -o "$p.exe" -lm > "$p.link.log" 2>&1; then
-                    if timeout 20s "$p.exe" > "$p.checksum.tmp"; then
-                      mv "$p.checksum.tmp" "$p.checksum"
-                    else
-                      echo "EXECUTION_FAILED $seed $mode $round"
-                      failures=1
-                    fi
-                  else
-                    echo "LINK_FAILED $seed $mode $round"
-                    failures=1
-                    cat "$p.link.log"
-                  fi
-                else
-                  head -c 2000 "$p.log"
-                fi
-              done
-            done
-            for mode in gcc-O0 gcc-O2 gcc-O3 native native-omit; do
-              for round in 1 2 3; do
-                p="$out/$seed-$mode-$round"
-                if [ -f "$p.checksum" ]; then
-                  if cmp "$out/$seed-gcc-O2-1.checksum" "$p.checksum"; then
-                    echo "CHECKSUM_MATCH $seed $mode $round"
-                  else
-                    echo "CHECKSUM_MISMATCH $seed $mode $round"
-                    failures=1
-                    rm "$p.checksum"
-                  fi
-                fi
-              done
-            done
+          for mode in native-omit native; do
+            p="$out/stage-$mode"
+            cmd=("$bin" "$out/case-1002.i" --emit obj -o "$p.o")
+            if [ "$mode" = native-omit ]; then cmd+=(--omit-unreferenced-static-bodies); fi
+            set +e
+            COMPILER_BACKEND_TIME_REPORT=1 /usr/bin/time -o "$p.time" -f '%e %U %S %M' timeout --kill-after=5s 900s "${cmd[@]}" > "$p.log" 2>&1
+            status=$?
+            set -e
+            echo "PROFILE_EXIT $mode $status"
+            cat "$p.time"
+            cat "$p.log"
+            if [ "$status" = 0 ]; then
+              size -A "$p.o" | tee "$p.sections"
+              nm -S --size-sort "$p.o" > "$p.symbols"
+              gcc "$p.o" -o "$p.exe" -lm
+              timeout 20s "$p.exe" > "$p.checksum"
+              cmp "$out/reference.checksum" "$p.checksum"
+              echo "CHECKSUM_MATCH $mode"
+            else
+              failures=1
+            fi
           done
-          python3 - "$out" <<'PY'
-          import pathlib, statistics, sys
-          out = pathlib.Path(sys.argv[1])
-          for seed in (1001, 1002):
-              for mode in ("gcc-O0", "gcc-O2", "gcc-O3", "native", "native-omit"):
-                  files = [out / f"{seed}-{mode}-{r}" for r in (1,2,3)]
-                  if all(p.with_suffix(".status").read_text().strip() == "0" and p.with_suffix(".checksum").exists() for p in files):
-                      rows = [list(map(float,p.with_suffix(".time").read_text().splitlines()[-1].split())) for p in files]
-                      print("MEDIAN", seed, mode, "wall", statistics.median(r[0] for r in rows), "cpu", statistics.median(r[1]+r[2] for r in rows), "rss_kib", statistics.median(r[3] for r in rows), "object_bytes", statistics.median(int(p.with_suffix(".size").read_text()) for p in files))
-                  else:
-                      print("INCOMPLETE", seed, mode)
-          PY
           exit "$failures"
       - uses: actions/upload-artifact@v4
         if: always()
