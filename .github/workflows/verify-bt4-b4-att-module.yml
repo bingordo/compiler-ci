@@ -1,0 +1,76 @@
+name: BT4 B4 assembler ELF acceptance
+on:
+  push:
+    branches: ['ci/bt4-b4-att-module']
+    paths: ['.github/workflows/verify-bt4-b4-att-module.yml']
+permissions:
+  contents: read
+  statuses: write
+jobs:
+  att:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.CI_KEY }}
+      - run: ssh-keyscan github.com >> ~/.ssh/known_hosts
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: 18ec76f484d00181d87441142a1eca2b03b26664
+          fetch-depth: 0
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: compiler -> target
+          key: bt4-b4-att
+      - name: Require independent tools
+        run: |
+          set -euo pipefail
+          for tool in as objcopy readelf cc; do
+            "$tool" --version | head -n 1
+          done
+      - name: Warm baseline and run
+        working-directory: compiler
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 18ec76f484d00181d87441142a1eca2b03b26664
+          cargo test -p compiler-backend-x86 --test att_module --no-run
+          /usr/bin/time -v cargo test -p compiler-backend-x86 --test att_module -- --test-threads=1 --nocapture 2>&1 | tee "$RUNNER_TEMP/baseline.log"
+      - name: Integrate exact candidate
+        working-directory: compiler
+        run: |
+          set -euo pipefail
+          git fetch --no-tags git@github.com:bingordo/compiler.git 7e1a839ff8e76f20ba4d80def82456124dfc9cf9
+          test "$(git rev-parse FETCH_HEAD)" = 7e1a839ff8e76f20ba4d80def82456124dfc9cf9
+          git -c user.name=compiler-ci -c user.email=compiler-ci@users.noreply.github.com merge --no-ff --no-edit 7e1a839ff8e76f20ba4d80def82456124dfc9cf9
+          git log -1 --format='integration=%H parents=%P tree=%T'
+          test "$(git rev-parse HEAD^1)" = 18ec76f484d00181d87441142a1eca2b03b26664
+          test "$(git rev-parse HEAD^2)" = 7e1a839ff8e76f20ba4d80def82456124dfc9cf9
+      - name: Warm candidate and run
+        working-directory: compiler
+        run: |
+          set -euo pipefail
+          cargo test -p compiler-backend-x86 --test att_module --no-run
+          /usr/bin/time -v cargo test -p compiler-backend-x86 --test att_module -- --test-threads=1 --nocapture 2>&1 | tee "$RUNNER_TEMP/candidate.log"
+      - name: Compare test coverage
+        run: |
+          set -euo pipefail
+          for side in baseline candidate; do
+            grep -E '^test .* \.\.\. ok$' "$RUNNER_TEMP/$side.log" | sort > "$RUNNER_TEMP/$side.tests"
+            test -s "$RUNNER_TEMP/$side.tests"
+          done
+          diff -u "$RUNNER_TEMP/baseline.tests" "$RUNNER_TEMP/candidate.tests"
+      - name: Publish exact candidate result
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ job.status }}
+        run: |
+          state="$RESULT"
+          if [ "$state" != success ] && [ "$state" != failure ]; then state=error; fi
+          gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" -f state="$state" -f context="bt4/b4-att" -f description="Assembler 7e1a839ff8e7" -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
