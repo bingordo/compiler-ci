@@ -9,7 +9,7 @@ jobs:
   check:
     runs-on: ubuntu-24.04
     env:
-      SOURCE_SHA: 80403e47cb62321db2c8d556b5c120c27a1cbcee
+      SOURCE_SHA: 5c5e48dcfb18aa9be4ab7bab8aec11e7afaaed22
       CARGO_INCREMENTAL: '0'
       CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
     steps:
@@ -38,8 +38,76 @@ jobs:
           echo "Matching lines: $(wc -l < /tmp/legacy-ir.txt)"
           echo "Affected files: $(cut -d: -f1 /tmp/legacy-ir.txt | sort -u | wc -l)"
           cat /tmp/legacy-ir.txt
-      - name: Compile diagnostic batch
+      - name: Convert all remaining native fixtures
         working-directory: compiler
+        shell: bash
         run: |
-          test "$(git rev-parse HEAD)" = "$SOURCE_SHA" || exit 1
-          cargo check -p compiler-ir --all-targets
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          python3 - <<'PY'
+          import pathlib, re, subprocess
+          from collections import Counter
+          files = subprocess.check_output(["git","ls-files","-z","*.ir"]).decode().split("\0")
+          pattern = re.compile(r"^([ \t]*%[\w]+)(:[\w]+)?([ \t]*=[ \t]*)(load|store|call)\.(i32|i64|ptr64|pointer|void)([ \t]+)([^#\r\n]*?)([ \t]*)(?=#|$)")
+          check = re.compile(r"(=\s*)(load|store|call)\.(i32|i64|ptr64|pointer|void)\b")
+          counts = Counter()
+          for name in filter(None, files):
+              p = pathlib.Path(name)
+              old = p.read_text()
+              header = next((l.strip() for l in old.splitlines() if l.strip() and not l.lstrip().startswith("#")), "")
+              if header not in ("compiler-ir-native-fixture 1","compiler-ir-native-module 3"):
+                  if check.search(old): counts["historical_negative_files"] += 1
+                  continue
+              def convert(m):
+                  lhs, ty, eq, op, kind, space, args, tail = m.groups()
+                  if op != "call" and kind == "void":
+                      raise ValueError(name)
+                  if not ty:
+                      if header != "compiler-ir-native-fixture 1": raise ValueError(name)
+                      ty = ":" + ("effect" if op == "store" or kind == "void" else "ptr64" if kind == "pointer" else kind)
+                  counts["instructions"] += 1
+                  if op == "call":
+                      symbol, *rest = args.split()
+                      symbol = bytes.fromhex(symbol).decode("ascii")
+                      if not re.fullmatch(r"[A-Za-z_.$][A-Za-z0-9_.$]*", symbol): raise ValueError(name)
+                      return lhs + ty + eq + "call.direct.typed " + symbol + " " + " ".join(rest) + tail
+                  return lhs + ty + eq + "typed." + op + space + args + " 1" + tail
+              new = []
+              for line in old.splitlines(keepends=True):
+                  body = line.rstrip("\r\n")
+                  ending = line[len(body):]
+                  if body.lstrip().startswith("# CHECK"):
+                      def convert_check(m):
+                          counts["checks"] += 1
+                          return m[1] + ("call.direct.typed" if m[2] == "call" else "typed." + m[2])
+                      body = check.sub(convert_check, body)
+                      # Direct-call checks may include the formerly hex-encoded symbol.
+                      body = re.sub(r"(call\.direct\.typed\s+)((?:[0-9a-f]{2})+)(?=\s|$)", lambda m: m[1]+bytes.fromhex(m[2]).decode("ascii"), body)
+                  else:
+                      body = pattern.sub(convert, body)
+                  new.append(body + ending)
+              updated = "".join(new)
+              if updated != old:
+                  p.write_text(updated)
+                  counts["files"] += 1
+          print(dict(counts))
+          PY
+          git diff --check
+          git diff --stat | tail -1
+          git diff --name-only | grep -v '\.ir && exit 1 || test "$?" = 1
+          # Publish a single guarded commit on the authorized feature branch only.
+          git config user.name "compiler fixture migration"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- '*.ir'
+          if ! git diff --cached --quiet; then
+            git commit -m "IR fixtures: migrate remaining legacy memory and direct calls [skip ci]"
+            remote=git@github.com:bingordo/compiler.git
+            branch=refs/heads/ir/remove-legacy-opcodes
+            test "$(git ls-remote "$remote" "$branch" | cut -f1)" = "$SOURCE_SHA"
+            git push "$remote" "HEAD:$branch"
+          fi
+          git rev-parse HEAD
+      - name: Compile workspace diagnostic batch
+        if: always()
+        working-directory: compiler
+        run: cargo check --workspace --all-targets
