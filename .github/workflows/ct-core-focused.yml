@@ -8,9 +8,9 @@ permissions:
 jobs:
   compiler-ir-opt:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 35
     env:
-      SOURCE_SHA: 8ec5805258868e3fc52c49fe0dfb4e9afdad4f74
+      SOURCE_SHA: baa8e1b9c94c4a358d30930f7444cf6d0353c245
       CARGO_INCREMENTAL: 0
     steps:
       - uses: actions/checkout@v4
@@ -33,8 +33,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: compiler -> target
-          key: focused-ct-ir-opt
-      - name: Verify merged cutover regression repairs
+          key: external-core
+      - name: Install required native GDB test dependency
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gdb
+      - name: Verify full merged four-crate core
         working-directory: compiler
         run: |
           set -euo pipefail
@@ -49,22 +53,22 @@ jobs:
           import json,pathlib,subprocess,sys
           out=pathlib.Path("target/regression-cutover-full")
           out.mkdir(parents=True,exist_ok=True)
-          import hashlib,re
-          def ident(s): return hashlib.sha256(s.encode()).hexdigest()[:16]
-          failed=0
-          for package,target in [("compiler-ir","native_verifier_fixture_matrix"),("compiler-ir","musttail_direct_fp"),("compiler-ir","musttail_verifier"),("compiler-ir","native_fixed_verifier_fixtures"),("compiler-opt","native_verifier_fixture_matrix")]:
-              log=out/(package+"-"+target+".log")
-              with log.open("w") as stream:
-                  proc=subprocess.run(["cargo","test","-p",package,"--test",target],stdout=stream,stderr=subprocess.STDOUT)
-              raw=log.read_text(errors="replace")
-              categories=["compact source parse failed","fixed native ABI invalid","native rejected valid SSA","native text writer","native text reader","binary writer","binary roundtrip","unexpectedly accepted","lost distinct CFG edge","lost deterministic verifier","unexpectedly lost checked compact seeds","musttail","tail call","final instruction","immediately","exceptional control flow"]
-              print(json.dumps({"package":package,"target_id":ident(target),"exit":proc.returncode,"counts":re.findall(r"test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored",raw),
-                  "errors":sorted(set(re.findall(r"error\[(E\d+)\]",raw))),
-                  "panic_sites":[[ident(x),int(y)] for x,y in re.findall(r"panicked at ([^:\n]+\.rs):(\d+):",raw)],
-                  "fixture_ids":sorted(set(ident(x) for x in re.findall(r"[a-zA-Z0-9_]+\.ir",raw))),
-                  "categories":[c for c in categories if c in raw]}))
-              failed |= bool(proc.returncode)
-          sys.exit(failed)
+          with (out/"runner.log").open("w") as stream:
+              proc=subprocess.run([sys.executable,"tools/regression.py","--profile","workspace","--suite","cargo-tests","--no-isolate-build-failures","--output",str(out)],stdout=stream,stderr=subprocess.STDOUT)
+          summary=out/"summary.json"
+          if not summary.exists():
+              print(json.dumps({"summary_missing":True,"exit":proc.returncode}))
+              sys.exit(proc.returncode or 1)
+          keys={"suite","status","test_counts","failed_test_case_ids","failed_test_targets","rustc_error_codes","rustc_error_sites","failed_packages","failed_target_ids"}
+          def report(node):
+              if isinstance(node,dict):
+                  row={k:v for k,v in node.items() if k in keys}
+                  if row: print(json.dumps(row),flush=True)
+                  for v in node.values(): report(v)
+              elif isinstance(node,list):
+                  for v in node: report(v)
+          report(json.loads(summary.read_text()))
+          sys.exit(proc.returncode)
           PY
       - name: Publish focused replay result
         if: always()
