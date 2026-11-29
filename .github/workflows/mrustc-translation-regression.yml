@@ -216,10 +216,17 @@ jobs:
           # executable even on failure; never export the source-bearing log.
           mv bin/mrustc bin/mrustc.real
           log="$RUNNER_TEMP/mrustc-gdb.log"
-          trap 'mv -f bin/mrustc.real bin/mrustc; rm -rf -- output-gdb "$log"' EXIT
+          export MRUSTC_GDB_DIR="$RUNNER_TEMP/mrustc-gdb"
+          mkdir -p "$MRUSTC_GDB_DIR"
+          trap 'mv -f bin/mrustc.real bin/mrustc; rm -rf -- output-gdb "$log" "$MRUSTC_GDB_DIR"' EXIT
           cat > bin/mrustc <<'SH'
           #!/usr/bin/env bash
+          trace="$MRUSTC_GDB_DIR/trace-$"
+          echo invoked > "$trace.invoked"
           exec gdb -q -nx -batch --return-child-result \
+            -ex "set logging file $trace" \
+            -ex 'set logging overwrite on' \
+            -ex 'set logging enabled on' \
             -ex 'set pagination off' \
             -ex 'set print frame-arguments none' \
             -ex 'set startup-with-shell off' \
@@ -230,9 +237,15 @@ jobs:
           timeout --signal=TERM --kill-after=10s 15m bin/minicargo \
             -L output-1.90.0 -o output-gdb ../source-current-main/crates/ir \
             > "$log" 2>&1 || rc=$?
-          python3 - "$log" "$rc" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 - "$log" "$rc" "$MRUSTC_GDB_DIR" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
           import pathlib,re,sys
+          root=pathlib.Path(sys.argv[3])
+          traces=list(root.glob("trace-*"))
+          print("debugger_invocations="+str(sum(p.suffix==".invoked" for p in traces)))
           report=pathlib.Path(sys.argv[1]).read_text(errors="replace")
+          report+="\n"+"\n".join(p.read_text(errors="replace") for p in traces if p.suffix!=".invoked")
+          for pattern in ["ptrace", "Operation not permitted", "No executable file", "No stack", "not in executable format", "No such file", "exited normally"]:
+              if pattern.lower() in report.lower(): print("debugger_diagnostic="+pattern)
           print("debugger_exit="+sys.argv[2])
           print("debugger_sigabrt="+str(int(bool(re.search(r"received signal SIGABRT",report)))))
           # GDB reports compiled C++ function symbols from the public mrustc
