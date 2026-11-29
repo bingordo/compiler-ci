@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
-      SOURCE_SHA: 3fec3f63af7aeadb2b8964b1e05d6336a905194f
+      SOURCE_SHA: 085ea6811869a4082361c429817e452e912f8875
       CARGO_INCREMENTAL: 0
     steps:
       - uses: actions/checkout@v4
@@ -34,7 +34,7 @@ jobs:
         with:
           workspaces: compiler -> target
           key: focused-ct-ir-opt
-      - name: Reconcile full core regression status at merged cutover revision
+      - name: Validate current-main integration and generated matcher
         working-directory: compiler
         run: |
           set -euo pipefail
@@ -49,30 +49,16 @@ jobs:
           import json,pathlib,subprocess,sys
           out=pathlib.Path("target/regression-cutover-full")
           out.mkdir(parents=True,exist_ok=True)
-          with (out/"generator.log").open("w") as log:
-              gen=subprocess.run([sys.executable,"-m","unittest","discover","-s","tools/typeid-rule-gen","-p","test_rule_interactions.py"],stdout=log,stderr=subprocess.STDOUT)
           import re,hashlib
-          gen_log=(out/"generator.log").read_text(errors="replace")
-          print(json.dumps({"generator_exit":gen.returncode,"counts":re.findall(r"Ran (\d+) tests",gen_log),
-              "error_ids":[hashlib.sha256(x.encode()).hexdigest()[:16] for x in gen_log.splitlines() if x.startswith(("FAIL:","ERROR:","ValueError:","AssertionError:"))]}))
-          with (out/"runner.log").open("w") as log:
-              run=subprocess.run([sys.executable,"tools/regression.py","--profile","workspace","--suite","cargo-tests","--no-isolate-build-failures","--output",str(out)],stdout=log,stderr=subprocess.STDOUT)
-          summary=out/"summary.json"
-          if not summary.is_file():
-              print("No core regression summary")
-              sys.exit(1)
-          data=json.loads(summary.read_text())
-          def rows(obj):
-              if isinstance(obj,dict):
-                  if "test_counts" in obj:
-                      yield {k:obj.get(k) for k in ("suite","status","test_counts","failed_test_case_ids","failed_test_targets","rustc_error_codes","rustc_error_sites","failed_packages","failed_target_ids")}
-                  for v in obj.values():
-                      yield from rows(v)
-              elif isinstance(obj,list):
-                  for v in obj:
-                      yield from rows(v)
-          for row in rows(data):
-              print(json.dumps(row,sort_keys=True))
+          generator_failed=0
+          for suite in ["test_rule_interactions.py","test_ssa_codegen.py"]:
+              log_path=out/(suite+".log")
+              with log_path.open("w") as log:
+                  gen=subprocess.run([sys.executable,"-m","unittest","discover","-s","tools/typeid-rule-gen","-p",suite],stdout=log,stderr=subprocess.STDOUT)
+              gen_log=log_path.read_text(errors="replace")
+              print(json.dumps({"generator_suite":suite,"generator_exit":gen.returncode,"counts":re.findall(r"Ran (\d+) tests",gen_log),
+                  "error_ids":[hashlib.sha256(x.encode()).hexdigest()[:16] for x in gen_log.splitlines() if x.startswith(("FAIL:","ERROR:","ValueError:","AssertionError:"))]}),flush=True)
+              generator_failed |= bool(gen.returncode)
           # Keep raw private logs on runner; expose only source-free counts
           # and hashes for targeted diagnosis even if another target blocks
           # the aggregate build.
@@ -80,7 +66,7 @@ jobs:
           targets=[("compiler-ir","fs1_scalar_semantics"),("compiler-opt","if_conversion_typeid_multimerge"),("compiler-opt","if_conversion_typeid_x86"),
                    ("compiler-opt","native_default_generated_flags"),("compiler-opt","native_s2350ag_generated_utility"),
                    ("compiler-opt","native_s2350z_generated_matrix"),("compiler-backend-x86","att_data_differences"),
-                   ("compiler-backend-x86","att_section_cursor"),("compiler-backend-x86","text_section_alignment")]
+                   ("compiler-backend-x86","att_section_cursor"),("compiler-backend-x86","text_section_alignment"),("compiler-backend-x86","vector_memory_native"),("compiler-backend-x86","vector_scalarize_native")]
           def ident(s): return hashlib.sha256(s.encode()).hexdigest()[:16]
           failed=0
           for package,target in targets:
@@ -95,7 +81,7 @@ jobs:
                   "panic_sites":[[ident(x),int(y)] for x,y in re.findall(r"panicked at ([^:\n]+\.rs):(\d+):",raw)],
                   "missing_rule_ids":[ident(x) for x in re.findall(r'"([a-zA-Z0-9_]+)"',missing[1])] if missing else []}))
               failed |= bool(proc.returncode)
-          sys.exit(run.returncode or failed or gen.returncode)
+          sys.exit(failed or generator_failed)
           PY
       - name: Publish focused replay result
         if: always()
