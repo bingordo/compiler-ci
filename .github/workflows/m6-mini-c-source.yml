@@ -1,62 +1,81 @@
-name: M6 Mini-C source corpus diagnostic
+name: W2 exact-source warning policy candidate validation (temporary)
 on:
-  workflow_dispatch:
-    inputs:
-      source_ref:
-        description: "Compiler branch, tag, or exact SHA"
-        required: true
-        type: string
-        default: main
-  push:
-    branches: [ci/m6-mini-c-source-validation]
+  pull_request:
+    branches: [main]
     paths: [.github/workflows/m6-mini-c-source.yml]
-
 permissions:
   contents: read
-
+concurrency:
+  group: w2-warning-candidate-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 jobs:
-  mini-c-source:
+  frontend:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/mini-c
+          ref: 01958d819c7f378043b777eded68cbce2a22a439
+          path: mini-c
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Integrate exact Mini-C main and report tested tree
+        working-directory: mini-c
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 01958d819c7f378043b777eded68cbce2a22a439
+          git -c user.name=CI -c user.email=ci@example.invalid merge --no-commit --no-ff f4a9206464cf2cf91bf8aed515aae351179fc753
+          git write-tree
+          git diff --cached --stat
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: mini-c -> target
+          key: w2-warning-frontend
+      - name: Frontend syntax, semantic, preprocessing and checker tests
+        working-directory: mini-c
+        run: cargo test -p mini-c-syntax -p mini-c-sema -p mini-c-preprocess -p mini-c --features mini-c/internal-cpp
+      - name: Check affected frontend packages with Clippy
+        working-directory: mini-c
+        run: cargo clippy -p mini-c-syntax -p mini-c-sema -p mini-c-preprocess -p mini-c --features mini-c/internal-cpp --all-targets -- -D warnings
+  production:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     env:
       CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
-      CARGO_INCREMENTAL: '0'
     steps:
-      - name: Checkout exact compiler candidate
+      - name: Checkout compiler candidate
         uses: actions/checkout@v4
         with:
           repository: bingordo/compiler
-          ref: ${{ inputs.source_ref || '9393011ef720b6e456e08e48496ad3b7a59d8549' }}
+          ref: 90a023c7e0467d41eec61307f48dd4c2bdc73950
           path: compiler
           ssh-key: ${{ secrets.CI_KEY }}
+          fetch-depth: 0
           persist-credentials: false
-      - name: Confirm source revision
-        run: git -C compiler rev-parse HEAD
+      - name: Integrate exact compiler main and report tested tree
+        working-directory: compiler
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 90a023c7e0467d41eec61307f48dd4c2bdc73950
+          git -c user.name=CI -c user.email=ci@example.invalid merge --no-commit --no-ff 18ec76f484d00181d87441142a1eca2b03b26664
+          git write-tree
+          git diff --cached --stat
       - name: Use public pinned Mini-C dependency
         run: git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+      - name: Isolate standalone workspace from unrelated private frontend
+        working-directory: compiler
+        run: |
+          cat > Cargo.toml <<'EOF'
+          [workspace]
+          resolver = "2"
+          members = ["crates/ir", "crates/opt", "crates/backend", "crates/backend-x86", "crates/backend-aarch64"]
+          EOF
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: compiler/tools/mini-c-driver -> target
           key: m6-mini-c-checked-source-v1
-      - name: Run checked Mini-C source corpus and GCC differential oracle
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p results
-          cargo test --manifest-path compiler/tools/mini-c-driver/Cargo.toml \
-            -p compiler-mini-c --lib \
-            m6_source::m6_real_checked_mini_c_source_vs_gcc -- --nocapture \
-            2>&1 | tee results/m6-mini-c-source.log
-          grep '^M6_MINIC,' results/m6-mini-c-source.log | tee -a "$GITHUB_STEP_SUMMARY"
-          grep '^M6_MINIC_SUMMARY,' results/m6-mini-c-source.log | tee -a "$GITHUB_STEP_SUMMARY"
-          test "$(grep -c '^M6_MINIC,' results/m6-mini-c-source.log)" -eq 9
-      - name: Check strict Mini-C Clippy
-        run: cargo clippy --manifest-path compiler/tools/mini-c-driver/Cargo.toml -p compiler-mini-c --all-targets -- -D warnings
-      - name: Save diagnostic log
-        uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: m6-mini-c-source-corpus
-          path: results/m6-mini-c-source.log
-          if-no-files-found: ignore
-          retention-days: 14
+      - name: Native warning regression and standalone driver compilation
+        run: cargo test --manifest-path compiler/tools/mini-c-driver/Cargo.toml --test native_warning_policy
+      - name: Check standalone executable
+        run: cargo check --manifest-path compiler/tools/mini-c-driver/Cargo.toml --bin compiler-mini-c
