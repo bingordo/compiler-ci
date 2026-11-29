@@ -1,0 +1,180 @@
+name: mrustc Rust-to-C regression isolation (#3648)
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/mrustc-translation-regression.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 145
+    steps:
+      - name: Checkout control source
+        uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: 9a0048acdb8b3b9b51e2caffcafdd9b088a50dfa
+          path: source-control
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+
+      - name: Checkout reported-failure source
+        uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: 7fc00c603aa052412b6e210b01ee098d33d13fc4
+          path: source-reported-failure
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+
+      - name: Checkout current-main source
+        uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: 1cfffc73b5a19d66224ae176caffa4601c80fc7d
+          path: source-current-main
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+
+      - name: Checkout pinned mrustc
+        uses: actions/checkout@v4
+        with:
+          repository: thepowersgang/mrustc
+          ref: bd11a1a17d3f548e90c710dc247785073fdc8d28
+          path: mrustc
+          persist-credentials: false
+
+      - name: Identify mrustc cache revision
+        id: mrustc-revision
+        shell: bash
+        run: echo "sha=$(git -C mrustc rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore prebuilt mrustc and Rust 1.90 libraries
+        id: mrustc-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            mrustc/bin
+            mrustc/output-1.90.0
+          key: mrustc-bootstrap-v1-${{ runner.os }}-ubuntu2404-rust190-${{ steps.mrustc-revision.outputs.sha }}
+
+      - name: Install mrustc build dependencies when the toolchain needs building
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ steps.mrustc-cache.outputs.cache-hit }}" == "true" ]] &&
+             [[ -x mrustc/bin/mrustc ]] &&
+             [[ -x mrustc/bin/minicargo ]] &&
+             [[ -f mrustc/output-1.90.0/libcore.rlib ]]; then
+            echo "Cached mrustc is complete; skipping apt install." >> "$GITHUB_STEP_SUMMARY"
+          else
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends build-essential zlib1g-dev pkg-config cmake curl python3 libssl-dev
+          fi
+          # GCC and Cargo are required even when mrustc itself came from cache.
+          command -v gcc
+          command -v cargo
+          command -v python3
+
+      - name: Build mrustc and matching Rust 1.90 libraries
+        id: toolchain
+        shell: bash
+        working-directory: mrustc
+        env:
+          RUSTC_VERSION: '1.90.0'
+          MRUSTC_TARGET_VER: '1.90'
+          OUTDIR_SUF: '-1.90.0'
+          PARLEVEL: '2'
+        run: |
+          set -euo pipefail
+          if [[ "${{ steps.mrustc-cache.outputs.cache-hit }}" == "true" ]] && \
+             [[ -x bin/mrustc ]] && [[ -x bin/minicargo ]] && \
+             [[ -f output-1.90.0/libcore.rlib ]]; then
+            echo "Using cached mrustc toolchain and Rust libraries" >> "$GITHUB_STEP_SUMMARY"
+          else
+            # Missing/incomplete caches rebuild in this runner.
+            timeout --signal=TERM --kill-after=10s 20m make -j2
+            timeout --signal=TERM --kill-after=10s 10m make RUSTCSRC
+            timeout --signal=TERM --kill-after=10s 55m make -f minicargo.mk LIBS
+          fi
+          test -x bin/mrustc
+          test -x bin/minicargo
+          test -f output-1.90.0/libcore.rlib
+
+      - name: Cache validated mrustc toolchain
+        if: success() && steps.mrustc-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            mrustc/bin
+            mrustc/output-1.90.0
+          key: mrustc-bootstrap-v1-${{ runner.os }}-ubuntu2404-rust190-${{ steps.mrustc-revision.outputs.sha }}
+
+
+      - name: Compare three pinned compiler-ir revisions with identical mrustc
+        shell: bash
+        working-directory: mrustc
+        env:
+          RUSTC_VERSION: '1.90.0'
+          MRUSTC_TARGET_VER: '1.90'
+          OUTDIR_SUF: '-1.90.0'
+          PARLEVEL: '2'
+          CC: gcc
+        run: |
+          set -euo pipefail
+          status=0
+          echo '## Rust-to-C and GCC compilation isolation' >> "$GITHUB_STEP_SUMMARY"
+          echo "mrustc SHA: $(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+          for spec in 'control:9a0048acdb8b3b9b51e2caffcafdd9b088a50dfa' 'reported-failure:7fc00c603aa052412b6e210b01ee098d33d13fc4' 'current-main:1cfffc73b5a19d66224ae176caffa4601c80fc7d'; do
+            name=${spec%%:*}
+            sha=${spec#*:}
+            source="../source-$name"
+            test "$(git -C "$source" rev-parse HEAD)" = "$sha"
+            out="output-isolation-$name"
+            log="$RUNNER_TEMP/translation-$name.log"
+            start=$SECONDS
+            rc=0
+            timeout --signal=TERM --kill-after=10s 18m bin/minicargo \
+              -L output-1.90.0 -o "$out" "$source/crates/ir" > "$log" 2>&1 || rc=$?
+            python3 - "$name" "$sha" "$rc" "$((SECONDS-start))" "$out" "$log" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import pathlib, re, sys
+          name, sha, rc, elapsed, out, log = sys.argv[1:]
+          files = [p for p in pathlib.Path(out).rglob("*.c") if p.is_file()]
+          libs = [p for p in pathlib.Path(out).rglob("*.rlib") if p.is_file()]
+          print(f"case={name} compiler={sha} exit={rc} seconds={elapsed} generated_c_count={len(files)} generated_c_bytes={sum(p.stat().st_size for p in files)} rlib_count={len(libs)}")
+          # Never export source, captured diagnostics, names, paths or private objects.
+          report = pathlib.Path(log).read_text(errors="replace")
+          categories = {
+              "rust_parse": r"parse error|unexpected token|expected token|unexpected end",
+              "rust_resolve": r"unresolved|failed to resolve|cannot find|unable to resolve",
+              "rust_typecheck": r"type mismatch|typecheck|type check|trait bound|not implemented for",
+              "rust_mir": r"MIR.*(?:error|panic|invalid)|(?:error|panic|invalid).*MIR",
+              "rust_unimplemented": r"TODO|unimplemented|not implemented",
+              "rust_panic": r"panicked|assertion failed|internal compiler error|BUG:",
+              "gcc_error": r"gcc: (?:fatal )?error|fatal error:|compilation terminated|undefined reference",
+              "process_failure": r"segmentation fault|killed|signal [0-9]+|out of memory",
+              "cargo_manifest": r"manifest|dependency.*(?:error|failed)|failed to load",
+          }
+          for key, pattern in categories.items():
+              count = len(re.findall(pattern, report, re.I))
+              if count:
+                  print(f"category={key} matches={count}")
+          print("log_bytes="+str(len(report.encode())))
+          PY
+            # A failed historical candidate is diagnostic evidence; the control
+            # and current main must both succeed for this experiment to pass.
+            if [[ "$name" != reported-failure ]] && [[ "$rc" != 0 ]]; then
+              status=1
+            fi
+            if [[ "$rc" == 0 ]] && ! find "$out" -type f -name '*.c' -print -quit | grep -q .; then
+              echo "case=$name missing_generated_c=1" | tee -a "$GITHUB_STEP_SUMMARY"
+              status=1
+            fi
+            rm -rf -- "$out" "$log"
+          done
+          exit "$status"
