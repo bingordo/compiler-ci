@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
-      SOURCE_SHA: 22f0a10a3484a39fd663fff0f1d7119302134250
+      SOURCE_SHA: a9ea5eab8c91c71e1fa6ada976e52d2d779ea877
       CARGO_INCREMENTAL: 0
     steps:
       - uses: actions/checkout@v4
@@ -34,45 +34,32 @@ jobs:
         with:
           workspaces: compiler -> target
           key: focused-ct-ir-opt
-      - name: Replay the ten historical failed targets via existing regression runner
+      - name: Reconcile full core regression status at merged cutover revision
         working-directory: compiler
         run: |
+          set -euo pipefail
+          cat > Cargo.toml <<'EOF'
+          [workspace]
+          resolver = "2"
+          members = ["crates/ir", "crates/opt", "crates/backend", "crates/backend-x86"]
+          exclude = ["crates/ir-macros", "crates/backend-aarch64"]
+          EOF
+          rm -f Cargo.lock
           python3 - <<'PY'
-          import hashlib, json, pathlib, subprocess, sys
-          wanted = {
-              "compiler-backend-x86": {"29d89240fcb2cf1a","3ae3784e6c23eb78","d857887c8044451e"},
-              "compiler-opt": {"086890cf03ee842c","19d5b12e1b30629f","474f00a933fcda5a","ba5ca37345201d86","d7d779fdf27ae405","da551678ca3d4313","f1c8267ebe963606"},
-          }
-          meta = json.loads(subprocess.check_output(["cargo","metadata","--no-deps","--format-version","1"]))
-          def ident(name):
-              return hashlib.sha256(name.encode()).hexdigest()[:16]
-          selected = []
-          found = set()
-          for p in meta["packages"]:
-              for t in p["targets"]:
-                  k = ident(t["name"])
-                  if "test" in t["kind"] and k in wanted.get(p["name"], set()):
-                      selected += ["--test", p["name"] + ":" + t["name"]]
-                      found.add((p["name"], k))
-          missing = {(p,k) for p,ks in wanted.items() for k in ks} - found
-          print("matched target count:", len(found), "missing:", sorted(missing), flush=True)
-          if not selected:
-              sys.exit(1)
-          selected += ["--test", "compiler-ir:native_fixture_text", "--test", "compiler-opt:typed_ctfe"]
-          out = pathlib.Path("target/regression-cutover")
-          out.mkdir(parents=True, exist_ok=True)
+          import json,pathlib,subprocess,sys
+          out=pathlib.Path("target/regression-cutover-full")
+          out.mkdir(parents=True,exist_ok=True)
           with (out/"runner.log").open("w") as log:
-              result = subprocess.run([sys.executable,"tools/regression.py","--profile","core","--output",str(out),*selected],stdout=log,stderr=subprocess.STDOUT)
-          summary = out/"summary.json"
+              run=subprocess.run([sys.executable,"tools/regression.py","--profile","workspace","--suite","cargo-tests","--no-isolate-build-failures","--output",str(out)],stdout=log,stderr=subprocess.STDOUT)
+          summary=out/"summary.json"
           if not summary.is_file():
-              print("No regression summary produced")
+              print("No core regression summary")
               sys.exit(1)
-          data = json.loads(summary.read_text())
-          # CI repo is public; do not publish private source, paths or raw test output.
+          data=json.loads(summary.read_text())
           def rows(obj):
               if isinstance(obj,dict):
                   if "test_counts" in obj:
-                      yield {k:obj.get(k) for k in ("suite","status","test_counts","failed_test_case_ids","failed_test_targets","rustc_error_codes","failed_packages")}
+                      yield {k:obj.get(k) for k in ("suite","status","test_counts","failed_test_case_ids","failed_test_targets","rustc_error_codes","rustc_error_sites","failed_packages","failed_target_ids")}
                   for v in obj.values():
                       yield from rows(v)
               elif isinstance(obj,list):
@@ -80,27 +67,7 @@ jobs:
                       yield from rows(v)
           for row in rows(data):
               print(json.dumps(row,sort_keys=True))
-          # Only emit hashes and fixed diagnostic categories, never raw private logs.
-          import re
-          categories = ["unexpected native IR source grammar","input parse","native ABI","compact source parse failed","fixed native ABI invalid","native rejected valid SSA","native text writer","native text reader","binary writer","roundtrip","observed pipeline failed","invalid intermediate ABI","too few independently checked pass snapshots","malformed TypeId native graph unexpectedly accepted","assertion failed","assertion `left == right` failed","unknown opcode","unsupported","indirect","variadic","missing","type mismatch"]
-          fixtures = sorted(pathlib.Path("crates/opt/tests/fixtures").glob("*.ir"))
-          for log in sorted(out.glob("focused-*.log")):
-              lines = log.read_text(errors="replace").splitlines()
-              for i,line in enumerate(lines):
-                  if "panicked at" not in line:
-                      continue
-                  msg = "\\n".join(lines[i:i+8])
-                  loc = re.search(r"([^/\s:]+\.rs):(\d+):",line)
-                  print(json.dumps({"suite":log.stem,"site": [ident(loc[1]),int(loc[2])] if loc else None,"categories":[c for c in categories if c in msg],"fixture_ids":[ident(p.name) for p in fixtures if p.name in msg],"diagnostic_id":ident(msg)}))
-          with (out/"memoryssa-feature.log").open("w") as log:
-              memoryssa = subprocess.run(["cargo","test","-p","compiler-opt","--features","typeid-memory-ssa","--test","m6_typeid_memoryssa_cfg"],stdout=log,stderr=subprocess.STDOUT)
-          feature_log = (out/"memoryssa-feature.log").read_text(errors="replace")
-          print(json.dumps({"feature_suite":"memoryssa","exit":memoryssa.returncode,"counts":re.findall(r"test result: (?:ok|FAILED)\\. (\\d+) passed; (\\d+) failed; (\\d+) ignored",feature_log),"error_codes":sorted(set(re.findall(r"error\\[(E\\d+)\\]",feature_log)))}))
-          for line in feature_log.splitlines():
-              if "panicked at" in line:
-                  loc = re.search(r"([^/\s:]+\.rs):(\d+):",line)
-                  print(json.dumps({"feature_panic_site":[ident(loc[1]),int(loc[2])] if loc else None}))
-          sys.exit(1 if missing or result.returncode or memoryssa.returncode else 0)
+          sys.exit(run.returncode)
           PY
       - name: Publish focused replay result
         if: always()
