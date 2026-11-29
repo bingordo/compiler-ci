@@ -1,0 +1,70 @@
+name: BT4 B3 S23 consolidation acceptance
+on:
+  push:
+    branches: ['ci/bt4-b3-s23-matrix']
+    paths: ['.github/workflows/verify-bt4-b3-s23.yml']
+permissions:
+  contents: read
+  statuses: write
+jobs:
+  s23:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.CI_KEY }}
+      - run: ssh-keyscan github.com >> ~/.ssh/known_hosts
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: d87b640a1e46fa027e313425253f9fa1372ab9c3
+          fetch-depth: 0
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: compiler -> target
+          key: bt4-b3-s23
+      - name: Baseline warmed native S23 matrix
+        working-directory: compiler
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = d87b640a1e46fa027e313425253f9fa1372ab9c3
+          cargo test -p compiler-backend-x86 --test native_s23_profitability --no-run
+          /usr/bin/time -v cargo test -p compiler-backend-x86 --test native_s23_profitability -- --test-threads=1 --nocapture 2>&1 | tee "$RUNNER_TEMP/baseline.log"
+      - name: Integrate pinned candidate
+        working-directory: compiler
+        run: |
+          set -euo pipefail
+          git fetch --no-tags git@github.com:bingordo/compiler.git 41f56771a23b3416323789911189b3160436dd5c
+          test "$(git rev-parse FETCH_HEAD)" = 41f56771a23b3416323789911189b3160436dd5c
+          git -c user.name=compiler-ci -c user.email=compiler-ci@users.noreply.github.com merge --no-ff --no-edit 41f56771a23b3416323789911189b3160436dd5c
+          git log -1 --format='integration=%H parents=%P tree=%T'
+          test "$(git rev-parse HEAD^1)" = d87b640a1e46fa027e313425253f9fa1372ab9c3
+          test "$(git rev-parse HEAD^2)" = 41f56771a23b3416323789911189b3160436dd5c
+      - name: Candidate warmed native S23 matrix
+        working-directory: compiler
+        run: |
+          set -euo pipefail
+          cargo test -p compiler-backend-x86 --test native_s23_profitability --no-run
+          /usr/bin/time -v cargo test -p compiler-backend-x86 --test native_s23_profitability -- --test-threads=1 --nocapture 2>&1 | tee "$RUNNER_TEMP/candidate.log"
+      - name: Compare family witnesses
+        run: |
+          set -euo pipefail
+          for side in baseline candidate; do
+            grep -E '^NATIVE_S23[0-9]+_(FAMILY|TOTAL) ' "$RUNNER_TEMP/$side.log" | sort > "$RUNNER_TEMP/$side.witness"
+            test -s "$RUNNER_TEMP/$side.witness"
+          done
+          diff -u "$RUNNER_TEMP/baseline.witness" "$RUNNER_TEMP/candidate.witness"
+      - name: Publish exact candidate result
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ job.status }}
+        run: |
+          state="$RESULT"
+          if [ "$state" != success ] && [ "$state" != failure ]; then state=error; fi
+          gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" -f state="$state" -f context="bt4/b3-s23" -f description="S23 41f56771a23b" -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
