@@ -1,0 +1,107 @@
+name: Native switch interval IR and optimizer validation
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/verify-switch-intervals.yml'
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Exact compiler branch, tag or commit to validate
+        required: false
+        default: main
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: switch-interval-validation
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout validation harness
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Checkout exact compiler source
+        uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: ${{ github.event_name == 'push' && 'b7825756e3d17bb30872c67acd9b4da9db9bd23a' || inputs.source_ref || 'main' }}
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - name: Restrict the compiler workspace to the native core
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          Path('compiler/Cargo.toml').write_text('''[workspace]
+          resolver = "2"
+          members = ["crates/ir", "crates/opt", "crates/backend", "crates/backend-x86"]
+          ''')
+          PY
+      - name: Record immutable compiler source identity
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha="$(git -C compiler rev-parse HEAD)"
+          [[ "$sha" == b7825756e3d17bb30872c67acd9b4da9db9bd23a ]]
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Compiler source: $sha" >> "$GITHUB_STEP_SUMMARY"
+      - name: Restore Rust build cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: compiler -> target
+          key: switch-interval-validation-v1
+          cache-workspace-crates: 'true'
+      - name: Verify canonical IR intervals and text/binary codecs
+        working-directory: compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test -p compiler-ir --test switch_cfg
+      - name: Verify SCCP exact-constant interval selection and default edges
+        working-directory: compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test -p compiler-opt --lib sccp_folds_constant_switch
+          cargo test -p compiler-opt --lib sccp_constant_switch_interval_miss
+      - name: Run complete optimizer library regression suite
+        working-directory: compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test -p compiler-opt --lib
+      - name: Run complete shared backend library regression suite
+        working-directory: compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test -p compiler-backend --lib
+      - name: Run strict Clippy over IR, optimizer and native backends
+        working-directory: compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo clippy -p compiler-ir -p compiler-opt -p compiler-backend -p compiler-backend-x86 --all-targets -- -D warnings
+      - name: Publish validation summary
+        if: always()
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+        run: |
+          {
+            echo "Compiler source: $SOURCE_SHA"
+            echo "Candidate: bingordo/compiler#3970"
+            echo "Coverage: interval verification, text v3, binary v1/v2 compatibility, SCCP edge selection, shared backend range lowering, optimizer suite and strict Clippy."
+          } >> "$GITHUB_STEP_SUMMARY"
