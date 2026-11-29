@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
-      SOURCE_SHA: 4b871ca2b8904ff5c341baa765e1dfcb597075fd
+      SOURCE_SHA: 2179cb8772034a08e507ac1dd414eb78bf9ea882
       CARGO_INCREMENTAL: 0
     steps:
       - uses: actions/checkout@v4
@@ -67,7 +67,29 @@ jobs:
                       yield from rows(v)
           for row in rows(data):
               print(json.dumps(row,sort_keys=True))
-          sys.exit(run.returncode)
+          # Keep raw private logs on runner; expose only source-free counts
+          # and hashes for targeted diagnosis even if another target blocks
+          # the aggregate build.
+          import hashlib,re
+          targets=[("compiler-ir","fs1_scalar_semantics"),("compiler-opt","if_conversion_typeid_multimerge"),
+                   ("compiler-opt","native_default_generated_flags"),("compiler-opt","native_s2350ag_generated_utility"),
+                   ("compiler-opt","native_s2350z_generated_matrix"),("compiler-backend-x86","att_data_differences"),
+                   ("compiler-backend-x86","att_section_cursor"),("compiler-backend-x86","text_section_alignment")]
+          def ident(s): return hashlib.sha256(s.encode()).hexdigest()[:16]
+          failed=0
+          for package,target in targets:
+              log=out/(ident(target)+".log")
+              with log.open("w") as stream:
+                  proc=subprocess.run(["cargo","test","-p",package,"--test",target],stdout=stream,stderr=subprocess.STDOUT)
+              raw=log.read_text(errors="replace")
+              missing=re.search(r'missing=\[([^\n]*)\]',raw)
+              print(json.dumps({"target_id":ident(target),"exit":proc.returncode,
+                  "counts":re.findall(r"test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored",raw),
+                  "errors":sorted(set(re.findall(r"error\[(E\d+)\]",raw))),
+                  "panic_sites":[[ident(x),int(y)] for x,y in re.findall(r"panicked at ([^:\n]+\.rs):(\d+):",raw)],
+                  "missing_rule_ids":[ident(x) for x in re.findall(r'"([a-zA-Z0-9_]+)"',missing[1])] if missing else []}))
+              failed |= bool(proc.returncode)
+          sys.exit(run.returncode or failed)
           PY
       - name: Publish focused replay result
         if: always()
