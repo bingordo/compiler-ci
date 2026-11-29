@@ -1,0 +1,68 @@
+name: x87 indexed arithmetic candidate 3964
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/candidate-x87-arithmetic-3964.yml'
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: c24097a346453b5d20f743da24003fc3498d1e3c
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - name: Verify generator and exact source
+        working-directory: compiler
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = c24097a346453b5d20f743da24003fc3498d1e3c
+          git rev-parse HEAD >> "$GITHUB_STEP_SUMMARY"
+          python3 tools/regen_x86_x87_stack_forms.py
+          cat > Cargo.toml <<'EOF'
+          [workspace]
+          resolver = "2"
+          members = ["crates/ir", "crates/opt", "crates/backend", "crates/backend-x86"]
+          EOF
+          rm -f Cargo.lock
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: compiler -> target
+      - name: Native GAS and ELF long-double arithmetic tests
+        working-directory: compiler
+        run: cargo test -p compiler-backend-x86 --lib x87_f80_physical_native_tests -- --nocapture
+  xed:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: c24097a346453b5d20f743da24003fc3498d1e3c
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - name: Build pinned Intel XED
+        run: |
+          set -euo pipefail
+          git clone --filter=blob:none https://github.com/intelxed/xed.git /tmp/xed
+          git -C /tmp/xed checkout 0bcb6237345c5066726dcc08b3d87928df3b5b26
+          git clone --filter=blob:none https://github.com/intelxed/mbuild.git /tmp/mbuild
+          git -C /tmp/mbuild checkout 1b437e409221a2b5703b4d8896baa20d43e4ba1a
+          cd /tmp/xed
+          ./mfile.py --install-dir=/tmp/xed-kit install
+      - name: Probe arithmetic forms and round-trip every stack index
+        run: |
+          set -euo pipefail
+          cc -std=c11 -Wall -Wextra -Werror -I/tmp/xed-kit/include/xed compiler/tools/tests/x86_x87_xed_roundtrip.c -L/tmp/xed-kit/lib -lxed -o /tmp/x87-roundtrip
+          export LD_LIBRARY_PATH=/tmp/xed-kit/lib
+          for spec in 'de c0' 'de c8' 'de e8' 'de e0' 'de f8' 'de f0'; do
+            set -- $spec
+            echo "Testing indexed x87 arithmetic $1 $2"
+            /tmp/x87-roundtrip - "$1" "$2"
+          done
