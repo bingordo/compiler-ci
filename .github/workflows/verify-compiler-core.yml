@@ -31,6 +31,8 @@ jobs:
   ir-production-boundary:
     runs-on: ubuntu-24.04
     timeout-minutes: 8
+    outputs:
+      source_sha: ${{ steps.boundary-source.outputs.sha }}
     steps:
       - name: Checkout exact source under review
         uses: actions/checkout@v4
@@ -80,31 +82,6 @@ jobs:
         with:
           path: .ir-boundary-verified
           key: ir-boundary-v1-${{ steps.boundary-source.outputs.sha }}
-
-  discover:
-    if: github.event_name == 'schedule'
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-    outputs:
-      refs: ${{ steps.refs.outputs.refs }}
-    steps:
-      - name: Checkout compiler for branch discovery
-        uses: actions/checkout@v4
-        with:
-          repository: bingordo/compiler
-          ref: main
-          path: compiler
-          ssh-key: ${{ secrets.CI_KEY }}
-          persist-credentials: false
-      - name: Resolve compiler main revision
-        id: refs
-        shell: bash
-        run: |
-          set -euo pipefail
-          sha="$(git -C compiler rev-parse HEAD)"
-          echo "refs=[\"$sha\"]" >> "$GITHUB_OUTPUT"
-          echo "Scheduled compiler main revision: $sha" >> "$GITHUB_STEP_SUMMARY"
 
   failure-receipt-tests:
     if: github.event_name == 'pull_request'
@@ -195,15 +172,13 @@ jobs:
         run: python3 tools/regression.py --profile workspace --suite cargo-tests --no-isolate-build-failures --output target/regression-core
 
   pr-core:
-    needs: discover
-    if: github.event_name == 'schedule' && needs.discover.outputs.refs != '[]'
-    strategy:
-      fail-fast: false
-      matrix:
-        source_ref: ${{ fromJSON(needs.discover.outputs.refs) }}
+    # Reuse the revision already resolved by the boundary job, even if a
+    # later boundary check failed; preserve independent regression coverage.
+    needs: ir-production-boundary
+    if: ${{ !cancelled() && github.event_name == 'schedule' && needs.ir-production-boundary.outputs.source_sha != '' }}
     uses: ./.github/workflows/verify-compiler-pr-head.yml
     with:
-      source_ref: ${{ matrix.source_ref }}
+      source_ref: ${{ needs.ir-production-boundary.outputs.source_sha }}
     secrets: inherit
 
   publish-core-result:
@@ -211,7 +186,7 @@ jobs:
     # unexpected skips. PR-only plan checks and manual historical runs cannot
     # replace evidence for the current-main gate.
     if: ${{ always() && (github.event_name == 'schedule' || github.event_name == 'push') }}
-    needs: [discover, core, pr-core]
+    needs: [ir-production-boundary, core, pr-core]
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     permissions:
@@ -221,8 +196,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
-          DISCOVER_RESULT: ${{ needs.discover.result }}
-          DISCOVER_REFS: ${{ needs.discover.outputs.refs }}
+          BOUNDARY_RESULT: ${{ needs.ir-production-boundary.result }}
+          BOUNDARY_SHA: ${{ needs.ir-production-boundary.outputs.source_sha }}
           SCHEDULE_RESULT: ${{ needs.pr-core.result }}
           CORE_RESULT: ${{ needs.core.result }}
           CORE_SHA: ${{ needs.core.outputs.source_sha }}
@@ -231,13 +206,11 @@ jobs:
           state=failure
           sha=unknown
           if [[ "$EVENT" == schedule ]]; then
-            if [[ "$DISCOVER_RESULT" == success ]]; then
-              sha=$(jq -er 'if length == 1 then .[0] else empty end' <<< "$DISCOVER_REFS") || sha=unknown
-              if [[ "$sha" =~ ^[0-9a-f]{40}$ && "$SCHEDULE_RESULT" == success ]]; then state=success; fi
-            fi
+            sha="${BOUNDARY_SHA:-unknown}"
+            if [[ "$sha" =~ ^[0-9a-f]{40}$ && "$BOUNDARY_RESULT" == success && "$SCHEDULE_RESULT" == success ]]; then state=success; fi
           else
             sha="${CORE_SHA:-unknown}"
-            if [[ "$sha" =~ ^[0-9a-f]{40}$ && "$CORE_RESULT" == success ]]; then state=success; fi
+            if [[ "$sha" =~ ^[0-9a-f]{40}$ && "$CORE_RESULT" == success && "$BOUNDARY_RESULT" == success && "$sha" == "$BOUNDARY_SHA" ]]; then state=success; fi
           fi
           gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" \
             -f state="$state" \
