@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: bingordo/compiler
-          ref: 5d33212503796da816c9bcab790189996c3838ab
+          ref: 268203f777899a5fd5f761958c2e6733b2150159
           path: compiler
           ssh-key: ${{ secrets.CI_KEY }}
           persist-credentials: false
@@ -21,7 +21,7 @@ jobs:
         working-directory: compiler
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = 5d33212503796da816c9bcab790189996c3838ab
+          test "$(git rev-parse HEAD)" = 268203f777899a5fd5f761958c2e6733b2150159
           git rev-parse HEAD
           python3 -m py_compile tools/regression.py tools/csmith_probe.py tools/test_csmith_probe.py
           python3 tools/test_csmith_probe.py
@@ -71,7 +71,7 @@ jobs:
               return rows, counts
           fixture_rows, fixture_counts = read_census("target/regression-focused")
           generated_rows, generated_counts = read_census("target/regression-generated")
-          print("Compiler SHA: 5d33212503796da816c9bcab790189996c3838ab")
+          print("Compiler SHA: 268203f777899a5fd5f761958c2e6733b2150159")
           print("IR fixtures:", len(fixtures), "expected rejection:", len(expected_error))
           print("Fixture proof rows:", len(fixture_rows), "verdicts:", dict(fixture_counts))
           print("Generated native fuzz cases:", len(generated_rows), "verdicts:", dict(generated_counts))
@@ -97,4 +97,77 @@ jobs:
             ${{ runner.temp }}/generated-fuzz-proof.log
             ${{ runner.temp }}/fs1-ctz.log
             ${{ runner.temp }}/ctz-smt.log
+          retention-days: 90
+
+  csmith-proof-capture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: 268203f777899a5fd5f761958c2e6733b2150159
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.CI_KEY }}
+      - name: Install Csmith and native reference toolchain
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y csmith clang z3
+          CSMITH_HEADER="$(dpkg -L csmith | grep '/csmith.h$' | head -1)"
+          test -n "$CSMITH_HEADER"
+          echo "CSMITH_INCLUDE=$(dirname "$CSMITH_HEADER")" >> "$GITHUB_ENV"
+      - name: Build Mini-C probe and production TypeId dump driver
+        working-directory: compiler
+        run: |
+          set -euo pipefail
+          cargo build --release --manifest-path tools/mini-c-driver/Cargo.toml --target-dir target/csmith-mini-c
+          cargo build --release --manifest-path crates/driver/Cargo.toml --target-dir target/csmith-proof-driver
+          test -x target/csmith-mini-c/release/compiler-mini-c
+          test -x target/csmith-proof-driver/release/compiler
+      - name: Generate and probe four immutable Csmith seeds with TypeId capture
+        working-directory: compiler
+        run: |
+          set -euo pipefail
+          SHA="$(git rev-parse HEAD)"
+          FRONTEND_SHA="$(python3 - <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "tools")
+          import csmith_probe
+          print(csmith_probe.pinned_frontend_revision(Path("tools/mini-c-driver/Cargo.toml").read_text()))
+          PY
+          )"
+          python3 tools/csmith_probe.py --generate --seed-base 1 --seed-count 4 --cases-dir "$RUNNER_TEMP/csmith-cases"
+          python3 tools/csmith_probe.py --probe --cases-dir "$RUNNER_TEMP/csmith-cases" --artifacts-dir "$RUNNER_TEMP/csmith-artifacts" --driver target/csmith-mini-c/release/compiler-mini-c --proof-driver target/csmith-proof-driver/release/compiler --proof-pairs-dir "$RUNNER_TEMP/csmith-proof-pairs" --include-dir "$CSMITH_INCLUDE" --compiler-sha "$SHA" --frontend-sha "$FRONTEND_SHA" --frontend minic --preprocess-c --minimum-native 0
+          cat "$RUNNER_TEMP/csmith-artifacts/summary.json"
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          summary = json.loads(Path(os.environ["RUNNER_TEMP"] + "/csmith-artifacts/summary.json").read_text())
+          print("Csmith TypeId proof capture:", summary.get("proof_capture_counts", {}))
+          PY
+      - name: Replay every captured Csmith TypeId pair
+        working-directory: compiler
+        run: |
+          set -euo pipefail
+          if find "$RUNNER_TEMP/csmith-proof-pairs" -mindepth 1 -maxdepth 1 -type d | grep -q .; then
+            python3 tools/regression.py --proof-pairs "$RUNNER_TEMP/csmith-proof-pairs" --smt --output target/csmith-proof
+            cat target/csmith-proof/summary.json
+          else
+            echo "No Csmith source in this four-seed sample produced dumpable TypeId IR; all capture rejections are retained in csmith-artifacts/summary.json." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: csmith-typeid-proof-capture
+          path: |
+            ${{ runner.temp }}/csmith-cases/
+            ${{ runner.temp }}/csmith-artifacts/
+            ${{ runner.temp }}/csmith-proof-pairs/
+            compiler/target/csmith-proof/
           retention-days: 90
