@@ -13,13 +13,32 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: review-sweep-${{ inputs.compiler_ref || 'fix/review-sweep-20261129' }}
+  group: review-sweep-${{ inputs.compiler_ref || github.ref }}
   cancel-in-progress: true
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
 jobs:
   crates:
-    name: Core IR, optimizer, shared backend, all targets
+    name: ${{ matrix.name }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: IR and optimizer
+            packages: compiler-ir compiler-opt
+          - name: Shared backend
+            packages: compiler-backend
+          - name: x86 backend
+            packages: compiler-backend-x86
+          - name: AArch64 backend
+            packages: compiler-backend-aarch64
+          - name: Wasm backend
+            packages: compiler-backend-wasm
+          - name: RISC-V backend
+            packages: compiler-backend-riscv64
     steps:
       - name: Checkout exact compiler source
         uses: actions/checkout@v4
@@ -30,44 +49,25 @@ jobs:
           ssh-key: ${{ secrets.CI_KEY }}
           persist-credentials: false
       - name: Confirm tested compiler revision
-        run: |
-          git -C compiler rev-parse HEAD | tee -a "$GITHUB_STEP_SUMMARY"
-          rustc --version | tee -a "$GITHUB_STEP_SUMMARY"
+        run: git -C compiler rev-parse HEAD | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Restrict workspace to core and backend crates
         working-directory: compiler
         run: |
+          # The driver's private frontends are validated by the driver job; the
+          # core workspace must not need them to resolve.
           cat > Cargo.toml <<'EOF'
           [workspace]
           resolver = "2"
           members = ["crates/ir","crates/ir-macros","crates/opt","crates/backend","crates/backend-x86","crates/backend-aarch64","crates/backend-wasm","crates/backend-riscv64"]
           EOF
-          rm -f Cargo.lock
       - uses: Swatinem/rust-cache@v2
         with:
-          key: review-sweep-20261129
-      - name: Test IR and optimizer
+          workspaces: compiler -> target
+          shared-key: review-sweep-v2
+          cache-on-failure: true
+      - name: Test ${{ matrix.name }}
         working-directory: compiler
-        run: cargo test --no-fail-fast -p compiler-ir -p compiler-opt
-      - name: Test shared backend
-        if: always()
-        working-directory: compiler
-        run: cargo test --no-fail-fast -p compiler-backend
-      - name: Test x86 backend
-        if: always()
-        working-directory: compiler
-        run: cargo test --no-fail-fast -p compiler-backend-x86
-      - name: Test aarch64 backend
-        if: always()
-        working-directory: compiler
-        run: cargo test --no-fail-fast -p compiler-backend-aarch64
-      - name: Test wasm backend
-        if: always()
-        working-directory: compiler
-        run: cargo test --no-fail-fast -p compiler-backend-wasm
-      - name: Test riscv64 backend
-        if: always()
-        working-directory: compiler
-        run: cargo test --no-fail-fast -p compiler-backend-riscv64
+        run: cargo test --no-fail-fast -p ${{ matrix.packages }}
   driver:
     name: Driver build with pinned frontends
     runs-on: ubuntu-24.04
@@ -83,11 +83,13 @@ jobs:
           persist-credentials: false
       - name: Confirm tested compiler revision
         run: git -C compiler rev-parse HEAD | tee -a "$GITHUB_STEP_SUMMARY"
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: review-sweep-driver-20261129
       - name: Fetch pinned public frontends over HTTPS
         run: git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: compiler -> target
+          shared-key: review-sweep-driver-v2
+          cache-on-failure: true
       - name: Build driver
         working-directory: compiler
         run: cargo build -p compiler --bin compiler
