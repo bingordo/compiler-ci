@@ -143,3 +143,100 @@ jobs:
         with:
           path: .verified-compiler-pr
           key: compiler-pr-passed-v1-${{ hashFiles('ci-workflow/.github/workflows/verify-compiler-pr-head.yml') }}-${{ inputs.source_ref }}
+
+  aarch64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+    steps:
+      - name: Configure SSH for pinned compiler dependencies
+        uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.CI_KEY }}
+      - name: Trust GitHub SSH host
+        run: ssh-keyscan github.com >> ~/.ssh/known_hosts
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: ${{ inputs.source_ref }}
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - name: Verify exact revision and native ARM64 runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C compiler rev-parse HEAD)" = "${{ inputs.source_ref }}"
+          test "$(uname -m)" = aarch64
+          command -v cc
+          command -v objcopy
+      - uses: actions/checkout@v4
+        with:
+          path: ci-workflow
+      - name: Check successful AArch64 validation for exact source SHA
+        id: passed
+        uses: actions/cache/restore@v4
+        with:
+          path: .verified-compiler-aarch64
+          key: compiler-pr-aarch64-v1-${{ hashFiles('ci-workflow/.github/workflows/verify-compiler-pr-head.yml') }}-${{ inputs.source_ref }}
+          lookup-only: true
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.passed.outputs.cache-hit != 'true'
+      - name: Prepare isolated AArch64 workspace
+        if: steps.passed.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p aarch64-workspace/crates aarch64-workspace/tools
+          cp -a compiler/crates/ir compiler/crates/ir-macros compiler/crates/opt compiler/crates/backend \
+            compiler/crates/backend-x86 compiler/crates/backend-aarch64 \
+            compiler/crates/backend-riscv64 compiler/crates/backend-wasm \
+            compiler/crates/driver aarch64-workspace/crates/
+          cp -a compiler/examples compiler/tests compiler/data aarch64-workspace/
+          cp -a compiler/tools aarch64-workspace/
+          test -s aarch64-workspace/data/aarch64_native_selector_rules.json
+          cat > aarch64-workspace/Cargo.toml <<'EOF'
+          [workspace]
+          resolver = "2"
+          members = ["crates/ir", "crates/ir-macros", "crates/opt", "crates/backend",
+                     "crates/backend-x86", "crates/backend-aarch64", "crates/backend-riscv64",
+                     "crates/backend-wasm", "crates/driver"]
+          exclude = ["tools/mini-c-driver"]
+          EOF
+      - uses: Swatinem/rust-cache@v2
+        if: steps.passed.outputs.cache-hit != 'true'
+        with:
+          workspaces: aarch64-workspace
+          key: external-pr-aarch64
+      - name: Check AArch64 backend with warnings as errors
+        if: steps.passed.outputs.cache-hit != 'true'
+        working-directory: aarch64-workspace
+        run: RUSTFLAGS="-D warnings" cargo check -p compiler-backend-aarch64 --all-targets
+      - name: Test shared IR and ABI machinery
+        if: steps.passed.outputs.cache-hit != 'true'
+        working-directory: aarch64-workspace
+        run: cargo test -p compiler-ir -p compiler-backend -- --test-threads=1
+      - name: Test AArch64 backend natively
+        if: steps.passed.outputs.cache-hit != 'true'
+        working-directory: aarch64-workspace
+        run: RUSTFLAGS="-D warnings" cargo test -p compiler-backend-aarch64 --all-targets -- --test-threads=1
+      - name: Build source compiler and run native AArch64 driver integration
+        if: steps.passed.outputs.cache-hit != 'true'
+        working-directory: aarch64-workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build -p compiler --bin compiler
+          COMPILER_DRIVER="$PWD/target/debug/compiler" bash tests/aarch64_driver_integration.sh
+      - name: Record successful AArch64 source SHA
+        if: success() && steps.passed.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p .verified-compiler-aarch64
+          printf '%s\n' "${{ inputs.source_ref }}" > .verified-compiler-aarch64/sha
+      - name: Cache successful AArch64 source SHA
+        if: success() && steps.passed.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .verified-compiler-aarch64
+          key: compiler-pr-aarch64-v1-${{ hashFiles('ci-workflow/.github/workflows/verify-compiler-pr-head.yml') }}-${{ inputs.source_ref }}
