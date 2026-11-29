@@ -195,3 +195,51 @@ jobs:
             rm -rf -- "$out" "$log"
           done
           exit "$status"
+
+      - name: Backtrace the pinned mrustc abort
+        if: failure() && steps.toolchain.outcome == 'success'
+        shell: bash
+        working-directory: mrustc
+        env:
+          RUSTC_VERSION: '1.90.0'
+          MRUSTC_TARGET_VER: '1.90'
+          OUTDIR_SUF: '-1.90.0'
+          PARLEVEL: '2'
+          CC: gcc
+        run: |
+          set -euo pipefail
+          if ! command -v gdb >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends gdb
+          fi
+          # Cache save happened before this temporary wrapper. Restore the
+          # executable even on failure; never export the source-bearing log.
+          mv bin/mrustc bin/mrustc.real
+          log="$RUNNER_TEMP/mrustc-gdb.log"
+          trap 'mv -f bin/mrustc.real bin/mrustc; rm -rf -- output-gdb "$log"' EXIT
+          cat > bin/mrustc <<'SH'
+          #!/usr/bin/env bash
+          exec gdb -q -nx -batch --return-child-result \
+            -ex 'set pagination off' \
+            -ex 'set print frame-arguments none' \
+            -ex 'set startup-with-shell off' \
+            -ex run -ex 'bt 24' --args "$(dirname "$0")/mrustc.real" "$@"
+          SH
+          chmod +x bin/mrustc
+          rc=0
+          timeout --signal=TERM --kill-after=10s 15m bin/minicargo \
+            -L output-1.90.0 -o output-gdb ../source-current-main/crates/ir \
+            > "$log" 2>&1 || rc=$?
+          python3 - "$log" "$rc" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import pathlib,re,sys
+          report=pathlib.Path(sys.argv[1]).read_text(errors="replace")
+          print("debugger_exit="+sys.argv[2])
+          print("debugger_sigabrt="+str(int(bool(re.search(r"received signal SIGABRT",report)))))
+          # GDB reports compiled C++ function symbols from the public mrustc
+          # executable. Never emit argument values, source text or paths.
+          for line in report.splitlines():
+              m=re.match(r"^#(\d+)\s+(?:0x[0-9a-fA-F]+\s+in\s+)?([A-Za-z_][A-Za-z0-9_:~]*)\s*\(",line)
+              if m:
+                  print("debugger_frame="+m.group(1)+":"+m.group(2))
+          PY
+          test "$rc" -ne 124
