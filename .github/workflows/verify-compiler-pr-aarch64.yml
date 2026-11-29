@@ -1,0 +1,74 @@
+name: Validate compiler PR AArch64 head
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/verify-compiler-pr-aarch64.yml'
+permissions:
+  contents: read
+concurrency:
+  group: compiler-pr-aarch64-4005
+  cancel-in-progress: true
+jobs:
+  native-aarch64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - name: Checkout exact compiler candidate
+        uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: 45cc9c086300b424d111a67d12eb88a0b22fd1a5
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - name: Verify exact candidate and native ARM host
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C compiler rev-parse HEAD)" = 45cc9c086300b424d111a67d12eb88a0b22fd1a5
+          test "$(uname -m)" = aarch64
+          command -v cc
+          command -v objcopy
+          echo 'Compiler candidate: 45cc9c086300b424d111a67d12eb88a0b22fd1a5' >> "$GITHUB_STEP_SUMMARY"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Prepare isolated backend workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p aarch64-workspace/crates aarch64-workspace/tools
+          cp -a compiler/crates/ir compiler/crates/opt compiler/crates/backend \
+            compiler/crates/backend-x86 compiler/crates/backend-aarch64 \
+            compiler/crates/backend-riscv64 compiler/crates/backend-wasm \
+            compiler/crates/driver aarch64-workspace/crates/
+          cp -a compiler/examples compiler/tests compiler/data aarch64-workspace/
+          cp -a compiler/tools aarch64-workspace/
+          test -s aarch64-workspace/data/aarch64_native_selector_rules.json
+          cat > aarch64-workspace/Cargo.toml <<'EOF'
+          [workspace]
+          resolver = "2"
+          members = ["crates/ir", "crates/opt", "crates/backend",
+                     "crates/backend-x86", "crates/backend-aarch64", "crates/backend-riscv64",
+                     "crates/backend-wasm", "crates/driver"]
+          exclude = ["tools/mini-c-driver"]
+          EOF
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: aarch64-workspace
+          key: compiler-pr-aarch64-4005
+      - name: Check AArch64 backend with warnings as errors
+        working-directory: aarch64-workspace
+        run: RUSTFLAGS="-D warnings" cargo check -p compiler-backend-aarch64 --all-targets
+      - name: Test shared IR and ABI machinery
+        working-directory: aarch64-workspace
+        run: cargo test -p compiler-ir -p compiler-backend -- --test-threads=1
+      - name: Test AArch64 backend natively
+        working-directory: aarch64-workspace
+        run: RUSTFLAGS="-D warnings" cargo test -p compiler-backend-aarch64 --all-targets -- --test-threads=1
+      - name: Build source compiler and run native AArch64 driver integration
+        working-directory: aarch64-workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build -p compiler --bin compiler
+          COMPILER_DRIVER="$PWD/target/debug/compiler" bash tests/aarch64_driver_integration.sh
+          echo 'Native AArch64 backend and source-to-ELF/GAS driver integration passed.' >> "$GITHUB_STEP_SUMMARY"
