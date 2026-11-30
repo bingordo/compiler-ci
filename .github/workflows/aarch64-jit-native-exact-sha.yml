@@ -43,6 +43,44 @@ jobs:
       - name: Compile native ARM64 AArch64 JIT linker test binary
         working-directory: compiler
         run: cargo test -p compiler-backend-aarch64 --test jit_runtime --no-run
+      - name: Install GDB for native AArch64 diagnosis
+        run: sudo apt-get update && sudo apt-get install -y gdb
+      - name: Run hanging CALL26 test under GDB with interrupt timeout
+        working-directory: compiler
+        shell: bash
+        run: |
+          set +e
+          test_bin="$(find target/debug/build -type f -name 'jit_runtime-*' -executable -print -quit)"
+          if [[ -z "$test_bin" ]]; then
+            echo "Could not find the compiled jit_runtime test binary"
+            exit 1
+          fi
+          echo "Debugging $test_bin"
+          timeout --foreground --signal=INT --kill-after=10s 20s \
+            gdb --quiet --batch --return-child-result \
+              -ex "set pagination off" \
+              -ex "set confirm off" \
+              -ex "run" \
+              -ex "echo \\n===== ALL THREAD BACKTRACES =====\\n" \
+              -ex "thread apply all bt full" \
+              -ex "echo \\n===== REGISTERS =====\\n" \
+              -ex "info registers" \
+              -ex "quit" \
+              --args "$test_bin" --exact links_and_executes_native_aarch64_text --nocapture \
+              2>&1 | tee gdb-call26.log
+          status=${PIPESTATUS[0]}
+          echo "GDB/timeout exit status: $status"
+          # Timeout (124) is expected for the known hang. The GDB transcript
+          # is retained as an artifact and the normal test step still verifies
+          # the expected behavior after the diagnostic.
+          exit 0
+      - name: Upload GDB backtrace
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: aarch64-jit-call26-gdb
+          path: compiler/gdb-call26.log
+          if-no-files-found: warn
       - name: Test CALL26 external veneer (native ARM64)
         working-directory: compiler
         run: timeout 90s cargo test -p compiler-backend-aarch64 --test jit_runtime links_and_executes_native_aarch64_text -- --exact --nocapture
