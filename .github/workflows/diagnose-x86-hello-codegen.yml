@@ -60,12 +60,32 @@ jobs:
           unsigned strlen_like(const char *s) { const char *p=s; while (*p) ++p; return (unsigned)(p-s); }
           void *memcpy_like(void *d, const void *s, unsigned n) { unsigned char *dd=d; const unsigned char *ss=s; while(n--) *dd++=*ss++; return d; }
           EOF
-          "$c" --gcc-driver -S -g0 artifacts/kernels/scalar.c -o artifacts/kernels/ours.s
-          gcc -O2 -fno-asynchronous-unwind-tables -S artifacts/kernels/scalar.c -o artifacts/kernels/gcc.s
-          # Reuse the small-real-source direction from compiler #1078. These two
-          # shapes correspond to musl's tiny strlen/strnlen-style loops without
-          # pretending extracted snippets are unchanged upstream TUs.
+          # Keep the baseline TU within the currently supported checked-C subset.
+          cat > artifacts/kernels/baseline.c <<'EOF'
+          int ret0(void) { return 0; }
+          int identity(int x) { return x; }
+          int add(int a, int b) { return a + b; }
+          int load(const int *p) { return *p; }
+          void store(int *p, int x) { *p = x; }
+          int call1(int (*f)(int), int x) { return f(x); }
+          EOF
+          "$c" --gcc-driver -S -g0 artifacts/kernels/baseline.c -o artifacts/kernels/ours.s
+          gcc -O2 -fno-asynchronous-unwind-tables -S artifacts/kernels/baseline.c -o artifacts/kernels/gcc.s
           diff -u artifacts/kernels/gcc.s artifacts/kernels/ours.s > artifacts/kernels/gcc-vs-ours.diff || true
+          # Probe musl-shaped loops separately. Rejection is recorded, not allowed
+          # to suppress the supported-kernel artifacts.
+          for k in strlen_like memcpy_like; do
+            case "$k" in
+              strlen_like) printf '%s\n' 'unsigned f(const char *s) { const char *p=s; while (*p) ++p; return (unsigned)(p-s); }' ;;
+              memcpy_like) printf '%s\n' 'void *f(void *d,const void *s,unsigned n){unsigned char *dd=d;const unsigned char *ss=s;while(n--)*dd++=*ss++;return d;}' ;;
+            esac > "artifacts/kernels/$k.c"
+            if "$c" --gcc-driver -S -g0 "artifacts/kernels/$k.c" -o "artifacts/kernels/$k.ours.s" 2>"artifacts/kernels/$k.stderr"; then
+              echo "$k=SUPPORTED" >> artifacts/kernels/status.txt
+            else
+              echo "$k=UNSUPPORTED_FRONTEND" >> artifacts/kernels/status.txt
+            fi
+            gcc -O2 -fno-asynchronous-unwind-tables -S "artifacts/kernels/$k.c" -o "artifacts/kernels/$k.gcc.s"
+          done
           {
             echo '## Our assembly'
             echo '~~~asm'
@@ -85,6 +105,7 @@ jobs:
             echo '~~~'
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: x86-hello-codegen
           path: artifacts/
