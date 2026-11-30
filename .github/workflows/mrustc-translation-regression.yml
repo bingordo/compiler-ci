@@ -196,7 +196,7 @@ jobs:
           done
           exit "$status"
 
-      - name: Backtrace the pinned mrustc abort
+      - name: Backtrace the minicargo abort
         if: failure() && steps.toolchain.outcome == 'success'
         shell: bash
         working-directory: mrustc
@@ -212,16 +212,14 @@ jobs:
             sudo apt-get update -qq
             sudo apt-get install -y --no-install-recommends gdb
           fi
-          # Cache save happened before this temporary wrapper. Restore the
-          # executable even on failure; never export the source-bearing log.
-          mv bin/mrustc bin/mrustc.real
-          log="$RUNNER_TEMP/mrustc-gdb.log"
-          export MRUSTC_GDB_DIR="$RUNNER_TEMP/mrustc-gdb"
-          mkdir -p "$MRUSTC_GDB_DIR"
-          trap 'mv -f bin/mrustc.real bin/mrustc; rm -rf -- output-gdb "$log" "$MRUSTC_GDB_DIR"' EXIT
-          cat > bin/mrustc <<'SH'
+          mv bin/minicargo bin/minicargo.real
+          log="$RUNNER_TEMP/minicargo-gdb.log"
+          export MINICARGO_GDB_DIR="$RUNNER_TEMP/minicargo-gdb"
+          mkdir -p "$MINICARGO_GDB_DIR"
+          trap 'mv -f bin/minicargo.real bin/minicargo; rm -rf -- output-gdb "$log" "$MINICARGO_GDB_DIR"' EXIT
+          cat > bin/minicargo <<'SH'
           #!/usr/bin/env bash
-          trace="$MRUSTC_GDB_DIR/trace-$"
+          trace="$MINICARGO_GDB_DIR/trace-${BASHPID}"
           echo invoked > "$trace.invoked"
           exec gdb -q -nx -batch --return-child-result \
             -ex "set logging file $trace" \
@@ -230,14 +228,14 @@ jobs:
             -ex 'set pagination off' \
             -ex 'set print frame-arguments none' \
             -ex 'set startup-with-shell off' \
-            -ex run -ex 'bt 24' --args "$(dirname "$0")/mrustc.real" "$@"
+            -ex run -ex 'bt 32' --args "$(dirname "$0")/minicargo.real" "$@"
           SH
-          chmod +x bin/mrustc
+          chmod +x bin/minicargo
           rc=0
           timeout --signal=TERM --kill-after=10s 15m bin/minicargo \
             -L output-1.90.0 -o output-gdb ../source-current-main/crates/ir \
             > "$log" 2>&1 || rc=$?
-          python3 - "$log" "$rc" "$MRUSTC_GDB_DIR" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 - "$log" "$rc" "$MINICARGO_GDB_DIR" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
           import pathlib,re,sys
           root=pathlib.Path(sys.argv[3])
           traces=list(root.glob("trace-*"))
@@ -248,11 +246,8 @@ jobs:
               if pattern.lower() in report.lower(): print("debugger_diagnostic="+pattern)
           print("debugger_exit="+sys.argv[2])
           print("debugger_sigabrt="+str(int(bool(re.search(r"received signal SIGABRT",report)))))
-          # GDB reports compiled C++ function symbols from the public mrustc
-          # executable. Never emit argument values, source text or paths.
           for line in report.splitlines():
-              m=re.match(r"^#(\d+)\s+(?:0x[0-9a-fA-F]+\s+in\s+)?([A-Za-z_][A-Za-z0-9_:~]*)\s*\(",line)
-              if m:
-                  print("debugger_frame="+m.group(1)+":"+m.group(2))
+              m=re.match(r"^#(\\d+)\\s+(?:0x[0-9a-fA-F]+\\s+in\\s+)?([A-Za-z_][A-Za-z0-9_:~]*)\\s*\\(",line)
+              if m: print("debugger_frame="+m.group(1)+":"+m.group(2))
           PY
           test "$rc" -ne 124
