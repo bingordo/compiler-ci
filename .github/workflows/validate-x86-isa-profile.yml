@@ -1,0 +1,102 @@
+name: Validate x86 ISA profile candidate
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Compiler branch, tag or commit to validate
+        required: false
+        default: isa-4008-x86-profiles-main2
+        type: string
+  pull_request:
+    paths:
+      - '.github/workflows/validate-x86-isa-profile.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: validate-x86-isa-${{ github.event.pull_request.number || inputs.source_ref || 'manual' }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Checkout compiler-ci harness
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Checkout exact compiler candidate
+        uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: ${{ inputs.source_ref || 'isa-4008-x86-profiles-main2' }}
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+
+      - name: Identify exact compiler revision
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha="$(git -C compiler rev-parse HEAD)"
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Compiler revision: $sha" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build products
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: compiler -> target
+          key: x86-isa-profile-v1
+          cache-workspace-crates: 'true'
+
+      - name: Test x86 target feature profiles and native detection
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd compiler
+          timeout --signal=TERM --kill-after=10s 8m \
+            cargo test -p compiler-backend-x86 --test target_feature_profiles \
+            2>&1 | tee "$RUNNER_TEMP/x86-isa-profile-tests.log"
+          grep -F 'test result: ok.' "$RUNNER_TEMP/x86-isa-profile-tests.log"
+
+      - name: Compile the production compiler driver
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd compiler
+          timeout --signal=TERM --kill-after=10s 15m \
+            cargo check -p compiler --bin compiler \
+            2>&1 | tee "$RUNNER_TEMP/compiler-driver-check.log"
+          grep -F 'Finished' "$RUNNER_TEMP/compiler-driver-check.log"
+
+      - name: Test compiler driver option and regression suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd compiler
+          timeout --signal=TERM --kill-after=10s 12m \
+            cargo test -p compiler --bin compiler \
+            2>&1 | tee "$RUNNER_TEMP/compiler-driver-tests.log"
+          grep -F 'test result: ok.' "$RUNNER_TEMP/compiler-driver-tests.log"
+
+      - name: Record validated compiler revision
+        if: always()
+        shell: bash
+        env:
+          COMPILER_SHA: ${{ steps.source.outputs.sha }}
+          JOB_RESULT: ${{ job.status }}
+        run: |
+          {
+            echo "## x86 ISA profile validation"
+            echo "- Compiler SHA: $COMPILER_SHA"
+            echo "- Result: $JOB_RESULT"
+          } >> "$GITHUB_STEP_SUMMARY"
