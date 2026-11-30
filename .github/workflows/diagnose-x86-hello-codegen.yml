@@ -1,0 +1,73 @@
+name: Diagnose x86 hello-world code generation
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: ['.github/workflows/diagnose-x86-hello-codegen.yml']
+permissions:
+  contents: read
+jobs:
+  x86-hello-codegen:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: 069d108b286ea6791a7731a5e3cf11091a9425a9
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.CI_KEY }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: compiler -> target
+      - name: Build production compiler
+        run: |
+          set -euo pipefail
+          echo "COMPILER_SHA=$(git -C compiler rev-parse HEAD)" | tee -a "$GITHUB_STEP_SUMMARY"
+          cargo build -p compiler --bin compiler --manifest-path compiler/Cargo.toml
+      - name: Compile hello world and capture x86 assembly
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          cat > artifacts/hello.c <<'EOF'
+          int puts(const char *);
+          int main(void) {
+              puts("Hello, world!");
+              return 0;
+          }
+          EOF
+          c="$PWD/compiler/target/debug/compiler"
+          "$c" --gcc-driver -S -g0 artifacts/hello.c -o artifacts/ours.s
+          gcc -O2 -fno-asynchronous-unwind-tables -S artifacts/hello.c -o artifacts/gcc.s
+          "$c" --gcc-driver -c -g0 artifacts/hello.c -o artifacts/ours.o
+          gcc artifacts/ours.o -o artifacts/ours
+          artifacts/ours > artifacts/output.txt
+          test "$(cat artifacts/output.txt)" = "Hello, world!"
+          objdump -drwC -Mintel artifacts/ours.o > artifacts/ours.objdump
+          gcc -O2 -c artifacts/hello.c -o artifacts/gcc.o
+          objdump -drwC -Mintel artifacts/gcc.o > artifacts/gcc.objdump
+          {
+            echo '## Our assembly'
+            echo '~~~asm'
+            cat artifacts/ours.s
+            echo '~~~'
+            echo '## GCC -O2 assembly'
+            echo '~~~asm'
+            cat artifacts/gcc.s
+            echo '~~~'
+            echo '## Object disassembly: ours'
+            echo '~~~'
+            cat artifacts/ours.objdump
+            echo '~~~'
+            echo '## Object disassembly: GCC'
+            echo '~~~'
+            cat artifacts/gcc.objdump
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: x86-hello-codegen
+          path: artifacts/
