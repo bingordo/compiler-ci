@@ -196,7 +196,7 @@ jobs:
           done
           exit "$status"
 
-      - name: Backtrace the minicargo abort
+      - name: Trace minicargo process tree and SIGABRT
         if: failure() && steps.toolchain.outcome == 'success'
         shell: bash
         working-directory: mrustc
@@ -208,48 +208,44 @@ jobs:
           CC: gcc
         run: |
           set -euo pipefail
-          if ! command -v gdb >/dev/null; then
-            sudo apt-get update -qq
-            sudo apt-get install -y --no-install-recommends gdb
-          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends strace
           mv bin/minicargo bin/minicargo.real
-          log="$RUNNER_TEMP/minicargo-gdb.log"
-          export MINICARGO_GDB_DIR="$RUNNER_TEMP/minicargo-gdb"
-          mkdir -p "$MINICARGO_GDB_DIR"
-          trap 'mv -f bin/minicargo.real bin/minicargo; rm -rf -- output-gdb "$log" "$MINICARGO_GDB_DIR"' EXIT
+          log="$RUNNER_TEMP/minicargo-strace.log"
+          export MINICARGO_TRACE_DIR="$RUNNER_TEMP/minicargo-strace"
+          mkdir -p "$MINICARGO_TRACE_DIR"
+          trap 'mv -f bin/minicargo.real bin/minicargo; rm -rf -- output-trace "$log" "$MINICARGO_TRACE_DIR"' EXIT
           cat > bin/minicargo <<'SH'
           #!/usr/bin/env bash
-          trace="$MINICARGO_GDB_DIR/trace-${BASHPID}"
-          echo invoked > "$trace.invoked"
-          exec gdb -q -nx -batch --return-child-result \
-            -ex "set logging file $trace" \
-            -ex 'set logging overwrite on' \
-            -ex 'set logging enabled on' \
-            -ex 'set pagination off' \
-            -ex 'set print frame-arguments none' \
-            -ex 'set startup-with-shell off' \
-            -ex 'set follow-fork-mode child' \
-            -ex 'set detach-on-fork on' \
-            -ex run -ex 'bt 32' --args "$(dirname "$0")/minicargo.real" "$@"
+          trace="$MINICARGO_TRACE_DIR/process"
+          exec strace -ff -qq -e trace=process -e signal=SIGABRT -o "$trace" \
+            "$(dirname "$0")/minicargo.real" "$@"
           SH
           chmod +x bin/minicargo
           rc=0
           timeout --signal=TERM --kill-after=10s 15m bin/minicargo \
-            -L output-1.90.0 -o output-gdb ../source-current-main/crates/ir \
+            -L output-1.90.0 -o output-trace ../source-current-main/crates/ir \
             > "$log" 2>&1 || rc=$?
-          python3 - "$log" "$rc" "$MINICARGO_GDB_DIR" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
-          import pathlib,re,sys
-          root=pathlib.Path(sys.argv[3])
-          traces=list(root.glob("trace-*"))
-          print("debugger_invocations="+str(sum(p.suffix==".invoked" for p in traces)))
-          report=pathlib.Path(sys.argv[1]).read_text(errors="replace")
-          report+="\n"+"\n".join(p.read_text(errors="replace") for p in traces if p.suffix!=".invoked")
-          for pattern in ["ptrace", "Operation not permitted", "No executable file", "No stack", "not in executable format", "No such file", "exited normally"]:
-              if pattern.lower() in report.lower(): print("debugger_diagnostic="+pattern)
-          print("debugger_exit="+sys.argv[2])
-          print("debugger_sigabrt="+str(int(bool(re.search(r"received signal SIGABRT",report)))))
-          for line in report.splitlines():
-              m=re.match(r"^#(\d+)\s+.*?\bin\s+([A-Za-z_][A-Za-z0-9_:~]*)\s*\(",line)
-              if m: print("debugger_frame="+m.group(1)+":"+m.group(2))
+          python3 - "$log" "$rc" "$MINICARGO_TRACE_DIR" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import pathlib,re,sys,os
+          log,rc,root=sys.argv[1],sys.argv[2],pathlib.Path(sys.argv[3])
+          print("trace_exit="+rc)
+          text=pathlib.Path(log).read_text(errors="replace")
+          files=list(root.glob("process.*"))
+          print("traced_processes="+str(len(files)))
+          aborts=[]
+          for path in files:
+              body=path.read_text(errors="replace")
+              if "SIGABRT" not in body: continue
+              pid=path.name.rsplit(".",1)[-1]
+              commands=re.findall(r'execve\("([^"]+)"',body)
+              exe=os.path.basename(commands[-1]) if commands else "unknown"
+              aborts.append((pid,exe))
+          for pid,exe in aborts:
+              if re.fullmatch(r"[A-Za-z0-9_.+-]{1,80}",exe):
+                  print("sigabrt_process="+pid+":"+exe)
+              else:
+                  print("sigabrt_process="+pid+":unknown")
+          print("sigabrt_count="+str(len(aborts)))
           PY
           test "$rc" -ne 124
