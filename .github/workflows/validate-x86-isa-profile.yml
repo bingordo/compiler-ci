@@ -105,3 +105,60 @@ jobs:
             echo "- Compiler SHA: $COMPILER_SHA"
             echo "- Result: $JOB_RESULT"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  baseline-main:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout compiler-ci harness
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Checkout current compiler main
+        uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: main
+          path: compiler-main
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+
+      - name: Make the CI deploy key available to Cargo git dependencies
+        uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.CI_KEY }}
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build products
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: compiler-main -> target
+          key: x86-isa-profile-main-baseline-v1
+          cache-workspace-crates: 'true'
+
+      - name: Run only the three candidate-failing tests on current main
+        shell: bash
+        run: |
+          set -uo pipefail
+          cd compiler-main
+          failed=0
+          tests=(
+            "gcc_driver_cases::reject_unsafe_or_unported_gcc_forms"
+            "tests::bulk_zero_preserves_sysv_argument_registers_and_adjacent_arrays"
+            "tests::large_fixed_array_uses_full_width_bound_and_nonoverlapping_frame_words"
+          )
+          for test_name in "${tests[@]}"; do
+            echo "=== current main baseline: $test_name ==="
+            if ! timeout --signal=TERM --kill-after=10s 8m \
+              cargo test -p compiler --bin compiler "$test_name" -- --exact --nocapture; then
+              echo "BASELINE_FAIL: $test_name" >> "$GITHUB_STEP_SUMMARY"
+              failed=1
+            else
+              echo "BASELINE_PASS: $test_name" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+          exit "$failed"
