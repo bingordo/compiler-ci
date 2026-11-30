@@ -1,0 +1,123 @@
+name: Diagnose x86 hello-world code generation
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: ['.github/workflows/diagnose-x86-hello-codegen.yml']
+permissions:
+  contents: read
+jobs:
+  x86-hello-codegen:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: 12beda5f6c80e7250ef9d30eecec7f4d2c25cc1d
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.CI_KEY }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: compiler -> target
+      - name: Regression test dead pointer parameter home (diagnostic)
+        run: cargo test --manifest-path compiler/Cargo.toml -p compiler-opt --lib dead_generic_pointer_home_with_independent_dereference -- --nocapture
+      - name: Build production compiler
+        run: |
+          set -euo pipefail
+          echo "COMPILER_SHA=$(git -C compiler rev-parse HEAD)" | tee -a "$GITHUB_STEP_SUMMARY"
+          cargo build -p compiler --bin compiler --manifest-path compiler/Cargo.toml
+      - name: Compile hello world and capture x86 assembly
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          cat > artifacts/hello.c <<'EOF'
+          int puts(const char *);
+          int main(void) {
+              puts("Hello, world!");
+              return 0;
+          }
+          EOF
+          c="$PWD/compiler/target/debug/compiler"
+          "$c" --gcc-driver -S -g0 artifacts/hello.c -o artifacts/ours.s
+          gcc -O2 -fno-asynchronous-unwind-tables -S artifacts/hello.c -o artifacts/gcc.s
+          "$c" --gcc-driver -c -g0 artifacts/hello.c -o artifacts/ours.o
+          gcc artifacts/ours.o -o artifacts/ours
+          artifacts/ours > artifacts/output.txt
+          test "$(cat artifacts/output.txt)" = "Hello, world!"
+          objdump -drwC -Mintel artifacts/ours.o > artifacts/ours.objdump
+          gcc -O2 -c artifacts/hello.c -o artifacts/gcc.o
+          objdump -drwC -Mintel artifacts/gcc.o > artifacts/gcc.objdump
+          mkdir -p artifacts/kernels
+          cat > artifacts/kernels/scalar.c <<'EOF'
+          int ret0(void) { return 0; }
+          int identity(int x) { return x; }
+          int add(int a, int b) { return a + b; }
+          int load(const int *p) { return *p; }
+          void store(int *p, int x) { *p = x; }
+          int call1(int (*f)(int), int x) { return f(x); }
+          unsigned strlen_like(const char *s) { const char *p=s; while (*p) ++p; return (unsigned)(p-s); }
+          void *memcpy_like(void *d, const void *s, unsigned n) { unsigned char *dd=d; const unsigned char *ss=s; while(n--) *dd++=*ss++; return d; }
+          EOF
+          # Keep the baseline TU within the currently supported checked-C subset.
+          cat > artifacts/kernels/baseline.c <<'EOF'
+          int ret0(void) { return 0; }
+          int identity(int x) { return x; }
+          int add(int a, int b) { return a + b; }
+          int load(const int *p) { return *p; }
+          void store(int *p, int x) { *p = x; }
+          int call1(int (*f)(int), int x) { return f(x); }
+          EOF
+          # Capture production TypeId input and every optimizer stage; never
+          # infer a frontend/optimizer defect from final assembly alone.
+          mkdir -p artifacts/ir-baseline artifacts/ir-hello
+          "$c" artifacts/kernels/baseline.c --language mini-c --target x86_64 --emit asm --dump-ir artifacts/ir-baseline --dump-ir-format text -o artifacts/kernels/ours.s
+          "$c" artifacts/hello.c --language mini-c --target x86_64 --emit asm --dump-ir artifacts/ir-hello --dump-ir-format text -o artifacts/hello-dumped.s
+          find artifacts/ir-baseline artifacts/ir-hello -type f | sort > artifacts/ir-manifest.txt
+          # Fail the diagnostic when private parameter homes survive the optimizer.
+          if grep -q 'store.ptr64' artifacts/ir-baseline/022_output.ir; then
+            echo 'Dead pointer homes remain in final optimized IR' >&2
+            exit 1
+          fi
+          gcc -O2 -fno-asynchronous-unwind-tables -S artifacts/kernels/baseline.c -o artifacts/kernels/gcc.s
+          diff -u artifacts/kernels/gcc.s artifacts/kernels/ours.s > artifacts/kernels/gcc-vs-ours.diff || true
+          # Probe musl-shaped loops separately. Rejection is recorded, not allowed
+          # to suppress the supported-kernel artifacts.
+          for k in strlen_like memcpy_like; do
+            case "$k" in
+              strlen_like) printf '%s\n' 'unsigned f(const char *s) { const char *p=s; while (*p) ++p; return (unsigned)(p-s); }' ;;
+              memcpy_like) printf '%s\n' 'void *f(void *d,const void *s,unsigned n){unsigned char *dd=d;const unsigned char *ss=s;while(n--)*dd++=*ss++;return d;}' ;;
+            esac > "artifacts/kernels/$k.c"
+            if "$c" --gcc-driver -S -g0 "artifacts/kernels/$k.c" -o "artifacts/kernels/$k.ours.s" 2>"artifacts/kernels/$k.stderr"; then
+              echo "$k=SUPPORTED" >> artifacts/kernels/status.txt
+            else
+              echo "$k=UNSUPPORTED_FRONTEND" >> artifacts/kernels/status.txt
+            fi
+            gcc -O2 -fno-asynchronous-unwind-tables -S "artifacts/kernels/$k.c" -o "artifacts/kernels/$k.gcc.s"
+          done
+          {
+            echo '## Our assembly'
+            echo '~~~asm'
+            cat artifacts/ours.s
+            echo '~~~'
+            echo '## GCC -O2 assembly'
+            echo '~~~asm'
+            cat artifacts/gcc.s
+            echo '~~~'
+            echo '## Object disassembly: ours'
+            echo '~~~'
+            cat artifacts/ours.objdump
+            echo '~~~'
+            echo '## Object disassembly: GCC'
+            echo '~~~'
+            cat artifacts/gcc.objdump
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: x86-hello-codegen
+          path: artifacts/
