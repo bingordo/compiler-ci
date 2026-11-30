@@ -10,7 +10,7 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
         with:
@@ -21,6 +21,9 @@ jobs:
           persist-credentials: false
       - name: Verify exact revision
         run: test "$(git -C compiler rev-parse HEAD)" = "${{ inputs.source_ref }}"
+      - name: Guard TypeId-only backend boundary and maintained native oracles
+        working-directory: compiler
+        run: python3 tools/check_bt4_backend_boundary.py
       - uses: actions/checkout@v4
         with:
           path: ci-workflow
@@ -77,6 +80,26 @@ jobs:
               print("Not a new test execution; retry at the next UTC day or dispatch the manual core gate.", file=summary)
           PY
           exit 1
+      - name: Configure SSH for private compiler driver dependencies
+        if: steps.passed.outputs.cache-hit != 'true' && steps.failed.outputs.cache-hit != 'true'
+        uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.CI_KEY }}
+      - name: Trust GitHub SSH host for compiler driver dependencies
+        if: steps.passed.outputs.cache-hit != 'true' && steps.failed.outputs.cache-hit != 'true'
+        run: ssh-keyscan github.com >> ~/.ssh/known_hosts
+      - name: Reuse Rust build cache for native JIT TLS driver test
+        if: steps.passed.outputs.cache-hit != 'true' && steps.failed.outputs.cache-hit != 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: compiler -> target
+          key: external-pr-jit-tls
+      - name: Test x86-64 source JIT TLS against GCC pthread oracle
+        if: steps.passed.outputs.cache-hit != 'true' && steps.failed.outputs.cache-hit != 'true'
+        working-directory: compiler
+        env:
+          CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+        run: cargo test -p compiler --test jit_tls -- --test-threads=1
       - name: Restrict workspace to core crates
         if: steps.passed.outputs.cache-hit != 'true' && steps.failed.outputs.cache-hit != 'true'
         shell: bash
@@ -118,7 +141,38 @@ jobs:
         id: ordinary
         if: steps.passed.outputs.cache-hit != 'true' && steps.failed.outputs.cache-hit != 'true'
         working-directory: compiler
+        env:
+          CI: ''
         run: python3 tools/regression.py --profile workspace --suite cargo-tests --no-isolate-build-failures --output target/regression-core
+      - name: Diagnose failing x86 and optimizer test targets
+        if: ${{ failure() && steps.ordinary.outcome == 'failure' }}
+        working-directory: compiler
+        env:
+          CI: ''
+        shell: bash
+        run: |
+          set -uo pipefail
+          failures=0
+          run_target() {
+            echo
+            echo "===== DIAGNOSTIC: $* ====="
+            "$@"
+            status=$?
+            if [[ $status -eq 0 ]]; then
+              echo "===== PASS: $* ====="
+            else
+              echo "===== FAIL ($status): $* ====="
+              failures=$((failures + 1))
+            fi
+          }
+          run_target cargo test -p compiler-backend-x86 --lib -- --test-threads=1
+          for target in att_debug_sections att_tls_gd att_x87 xed_asm_avx10 xed_asm_evex xed_asm_evex_rounding xed_asm_legacy xed_asm_legacy_sse xed_asm_vex; do
+            run_target cargo test -p compiler-backend-x86 --test "$target" -- --test-threads=1
+          done
+          run_target cargo test -p compiler-opt --test generated_native_complement_dag -- --test-threads=1
+          run_target cargo test -p compiler-opt --test native_s2350aa_generated_nearmisses -- --test-threads=1
+          echo "Diagnostic targets failed: $failures"
+          test "$failures" -eq 0
       - name: Classify completed ordinary test failure for exact-SHA reuse
         id: failure-receipt
         if: ${{ failure() && steps.ordinary.outcome == 'failure' && steps.failed.outputs.cache-hit != 'true' && steps.environment.outputs.known == 'true' }}
@@ -221,6 +275,14 @@ jobs:
         if: steps.passed.outputs.cache-hit != 'true'
         working-directory: aarch64-workspace
         run: cargo test -p compiler-backend-aarch64 --all-targets -- --test-threads=1
+      - name: Test native AArch64 JIT driver direct and fork modes
+        if: steps.passed.outputs.cache-hit != 'true'
+        working-directory: aarch64-workspace
+        run: cargo test -p compiler --test mini_c_cli cli_aarch64_jit -- --test-threads=1
+      - name: Test native AArch64 JIT TLS source and pthread oracle
+        if: steps.passed.outputs.cache-hit != 'true'
+        working-directory: aarch64-workspace
+        run: cargo test -p compiler --test jit_tls -- --test-threads=1
       - name: Build source compiler and run native AArch64 driver integration
         if: steps.passed.outputs.cache-hit != 'true'
         working-directory: aarch64-workspace
