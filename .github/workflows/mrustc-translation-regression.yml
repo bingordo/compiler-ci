@@ -249,3 +249,51 @@ jobs:
           print("sigabrt_count="+str(len(aborts)))
           PY
           test "$rc" -ne 124
+
+      - name: GDB all minicargo descendants on SIGABRT
+        if: failure() && steps.toolchain.outcome == 'success'
+        shell: bash
+        working-directory: mrustc
+        env:
+          RUSTC_VERSION: '1.90.0'
+          MRUSTC_TARGET_VER: '1.90'
+          OUTDIR_SUF: '-1.90.0'
+          PARLEVEL: '2'
+          CC: gcc
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gdb
+          trace="$RUNNER_TEMP/minicargo-multiinferior-gdb.log"
+          set +e
+          timeout --signal=TERM --kill-after=10s 15m gdb -q -nx -batch --return-child-result \
+            -ex 'set pagination off' \
+            -ex 'set print frame-arguments none' \
+            -ex 'set detach-on-fork off' \
+            -ex 'set follow-fork-mode parent' \
+            -ex 'set schedule-multiple on' \
+            -ex 'handle SIGABRT stop print pass' \
+            -ex 'handle SIGSEGV stop print pass' \
+            -ex 'run' \
+            -ex 'info inferiors' -ex 'info proc exe' -ex 'bt 40' \
+            -ex 'continue' \
+            -ex 'info inferiors' -ex 'info proc exe' -ex 'bt 40' \
+            --args bin/minicargo -L output-1.90.0 -o output-gdb ../source-current-main/crates/ir \
+            > "$trace" 2>&1
+          rc=$?
+          set -e
+          python3 - "$trace" "$rc" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import pathlib,re,sys
+          data=pathlib.Path(sys.argv[1]).read_text(errors="replace")
+          print("gdb_exit="+sys.argv[2])
+          print("gdb_sigabrt_stops="+str(len(re.findall(r"Program received signal SIGABRT",data))))
+          print("gdb_sigsegv_stops="+str(len(re.findall(r"Program received signal SIGSEGV",data))))
+          for match in re.finditer(r"Program received signal (SIG[A-Z0-9]+)",data):
+              tail=data[match.end():]
+              frame=re.search(r"\n#0\s+.*?\bin\s+([A-Za-z_][A-Za-z0-9_:~]*)",tail)
+              exe=re.search(r"process\s+(\d+)\s+.*?\n.*?exec file:\s*'([^']+)'",data[:match.start()][-1800:],re.S)
+              print("gdb_stop="+match.group(1)+":frame="+(frame.group(1) if frame else "unavailable"))
+          for token in ["No stack", "not being run", "Cannot access memory"]:
+              if token.lower() in data.lower(): print("gdb_diagnostic="+token)
+          PY
+          rm -rf -- output-gdb "$trace"
