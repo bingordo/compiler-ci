@@ -1,0 +1,47 @@
+name: X7 rotate lowering trial
+on:
+  pull_request:
+    paths: ['.github/workflows/x7-rotate-lowering-trial.yml']
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: f1b65d0f3b607590623bc84926bb635eb2bcef5f
+          ssh-key: ${{ secrets.CI_KEY }}
+      - run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = f1b65d0f3b607590623bc84926bb635eb2bcef5f
+          git config --global url.https://github.com/.insteadOf ssh://git@github.com/
+          export CARGO_NET_GIT_FETCH_WITH_CLI=true
+          cargo test -p compiler-backend-x86 --lib --features x7-rotate-lowering-trial shift
+          cargo build -p compiler --bin compiler --features compiler-backend-x86/x7-rotate-lowering-trial
+          cat > /tmp/rot.c <<'EOF'
+          unsigned long x7_rol(unsigned long x, unsigned long n) { return (x << n) | (x >> (64 - n)); }
+          unsigned long x7_ror(unsigned long x, unsigned long n) { return (x >> n) | (x << (64 - n)); }
+          EOF
+          cat > /tmp/check.c <<'EOF'
+          extern unsigned long x7_rol(unsigned long, unsigned long), x7_ror(unsigned long, unsigned long);
+          int main(void) {
+              unsigned long x=0x9e3779b97f4a7c15UL;
+              for (unsigned i=0; i<1000; ++i) {
+                  x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+                  for (unsigned n=1; n<64; ++n) {
+                      if (x7_rol(x,n) != ((x<<n)|(x>>(64-n)))) return 1;
+                      if (x7_ror(x,n) != ((x>>n)|(x<<(64-n)))) return 2;
+                  }
+              }
+              return 0;
+          }
+          EOF
+          target/debug/compiler /tmp/rot.c -O2 --language mini-c --target x86_64 --emit asm -o /tmp/rot.s
+          cat /tmp/rot.s
+          grep -Eq '[[:space:]]rolq[[:space:]]' /tmp/rot.s
+          grep -Eq '[[:space:]]rorq[[:space:]]' /tmp/rot.s
+          target/debug/compiler /tmp/rot.c -O2 --language mini-c --target x86_64 --emit obj -o /tmp/rot.o
+          for file in /tmp/rot.s /tmp/rot.o; do
+            gcc -O2 /tmp/check.c "$file" -o /tmp/rot-check
+            /tmp/rot-check
+          done
