@@ -1,39 +1,63 @@
-# Test the standalone mini-emacs core at an exact compiler commit.
-name: Mini Emacs Tests
+# Independent mini-emacs regression gate; does not depend on compiler/core-regression.
+name: Mini Emacs Regression
 on:
   push:
     branches: [main]
     paths: [.github/workflows/test-mini-emacs.yml]
+  schedule:
+    - cron: '17 10 * * *'
   workflow_dispatch:
     inputs:
       compiler_sha:
-        description: "Full bingordo/compiler commit SHA to test"
+        description: "Optional full compiler commit SHA (otherwise main)"
         required: false
         type: string
+permissions:
+  contents: read
+concurrency:
+  group: mini-emacs-regression
+  cancel-in-progress: false
 jobs:
-  test:
+  mini-emacs-regression:
+    name: mini-emacs/regression
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - name: Validate commit input
+      - name: Checkout compiler source
         env:
-          SHA: ${{ inputs.compiler_sha || 'c7a36f28987dfbc3df5d9e509e813120ea52b844' }}
-        run: |
-          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
-          echo "COMPILER_SHA=$SHA" >> "$GITHUB_ENV"
-      - name: Checkout compiler at exact SHA
-        env:
+          REQUESTED_SHA: ${{ inputs.compiler_sha }}
+          EVENT: ${{ github.event_name }}
           CI_KEY: ${{ secrets.CI_KEY }}
         run: |
+          set -euo pipefail
+          if [ -n "$REQUESTED_SHA" ]; then
+            [[ "$REQUESTED_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          fi
           mkdir -p ~/.ssh
           chmod 700 ~/.ssh
           printf '%s\n' "$CI_KEY" > ~/.ssh/id_ed25519
           chmod 600 ~/.ssh/id_ed25519
           ssh-keyscan github.com >> ~/.ssh/known_hosts
           git clone --filter=blob:none --no-checkout git@github.com:bingordo/compiler.git compiler
-          git -C compiler fetch origin "$COMPILER_SHA"
-          git -C compiler checkout --detach "$COMPILER_SHA"
-          test "$(git -C compiler rev-parse HEAD)" = "$COMPILER_SHA"
-          echo "Tested compiler SHA: $COMPILER_SHA" >> "$GITHUB_STEP_SUMMARY"
-      - name: Run mini-emacs tests
-        run: cargo test --manifest-path compiler/tools/mini-emacs/Cargo.toml
+          if [ -n "$REQUESTED_SHA" ]; then
+            git -C compiler fetch origin "$REQUESTED_SHA"
+            TARGET="$REQUESTED_SHA"
+          elif [ "$EVENT" = push ]; then
+            # Initial candidate regression on workflow change.
+            TARGET=c7a36f28987dfbc3df5d9e509e813120ea52b844
+            git -C compiler fetch origin "$TARGET"
+          else
+            # Daily regression tracks current compiler main.
+            git -C compiler fetch origin main
+            TARGET="$(git -C compiler rev-parse FETCH_HEAD)"
+            if ! git -C compiler cat-file -e "$TARGET:tools/mini-emacs/Cargo.toml" 2>/dev/null; then
+              # Until the editor PR merges, exercise its feature branch.
+              git -C compiler fetch origin tools/mini-emacs-tests
+              TARGET="$(git -C compiler rev-parse FETCH_HEAD)"
+            fi
+          fi
+          git -C compiler checkout --detach "$TARGET"
+          test "$(git -C compiler rev-parse HEAD)" = "$TARGET"
+          echo "Tested compiler SHA: $TARGET" >> "$GITHUB_STEP_SUMMARY"
+      - name: Run standalone mini-emacs regression
+        run: cargo test --manifest-path compiler/tools/mini-emacs/Cargo.toml --all-targets
