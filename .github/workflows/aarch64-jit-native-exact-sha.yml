@@ -1,0 +1,67 @@
+name: AArch64 JIT native ARM validation
+
+on:
+  push:
+    branches:
+      - aarch64-jit-native-validation-7f380d9f
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  statuses: write
+
+jobs:
+  aarch64-jit-native:
+    name: AArch64 JIT on native ARM64
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 35
+    env:
+      COMPILER_SHA: 7f380d9f607dd6e91ebd341e46db6da2ffcf8ef7
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Checkout exact compiler candidate
+        uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: 7f380d9f607dd6e91ebd341e46db6da2ffcf8ef7
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - name: Use HTTPS for pinned frontend dependencies
+        run: git config --global url.https://github.com/.insteadOf ssh://git@github.com/
+      - name: Fetch compiler dependencies
+        working-directory: compiler
+        run: cargo fetch
+      - name: Compile the complete native AArch64 compiler driver
+        working-directory: compiler
+        run: cargo check -p compiler
+      - name: Run AArch64 executable linker and relocation tests natively
+        working-directory: compiler
+        run: |
+          cargo test -p compiler-backend-aarch64 jit::tests:: -- --nocapture
+      - name: Run AArch64 driver direct and fork execution tests natively
+        working-directory: compiler
+        run: cargo test -p compiler --test mini_c_cli cli_aarch64_jit_direct_and_fork -- --exact --nocapture
+      - name: Run explicit shared-library import tests natively
+        working-directory: compiler
+        run: cargo test -p compiler --test mini_c_cli cli_aarch64_jit_explicit_shared_library -- --exact --nocapture
+      - name: Run unsupported TLS fail-closed test natively
+        working-directory: compiler
+        run: cargo test -p compiler --test mini_c_cli cli_aarch64_jit_rejects_thread_local_storage -- --exact --nocapture
+      - name: Publish exact compiler native ARM validation status
+        if: always()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOB_STATUS: ${{ job.status }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          state=success
+          if [[ "$JOB_STATUS" != "success" ]]; then state=failure; fi
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" --method POST \
+            -f state="$state" \
+            -f context="aarch64-jit-runtime-native" \
+            -f description="Native ARM64 JIT validation $JOB_STATUS; compiler ${COMPILER_SHA:0:8}" \
+            -f target_url="$RUN_URL"
