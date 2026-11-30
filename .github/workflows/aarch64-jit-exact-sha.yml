@@ -1,0 +1,83 @@
+name: AArch64 JIT exact-SHA validation
+
+on:
+  push:
+    branches:
+      - aarch64-jit-validation-workflow-7511c408
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  statuses: write
+
+jobs:
+  aarch64-jit:
+    name: AArch64 JIT (QEMU, pinned compiler SHA)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      COMPILER_SHA: 7511c408f49a98a4cedc4c69110d969bebe6ef73
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Checkout exact compiler candidate
+        uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: 7511c408f49a98a4cedc4c69110d969bebe6ef73
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - name: Install AArch64 cross tools and QEMU
+        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
+      - name: Install Rust AArch64 target
+        run: rustup target add aarch64-unknown-linux-gnu
+      - name: Configure cross linker and QEMU runner
+        working-directory: compiler
+        run: |
+          mkdir -p .cargo
+          cat > .cargo/config.toml <<'EOF'
+          [target.aarch64-unknown-linux-gnu]
+          linker = "aarch64-linux-gnu-gcc"
+          runner = ["qemu-aarch64", "-L", "/usr/aarch64-linux-gnu"]
+          EOF
+      - name: Use HTTPS for pinned frontend dependencies
+        run: git config --global url.https://github.com/.insteadOf ssh://git@github.com/
+      - name: Fetch compiler dependencies
+        working-directory: compiler
+        run: cargo fetch
+      - name: Compile the complete AArch64 compiler driver
+        working-directory: compiler
+        run: cargo check -p compiler --target aarch64-unknown-linux-gnu
+      - name: Run AArch64 executable linker and relocation tests
+        working-directory: compiler
+        run: cargo test -p compiler-backend-aarch64 --target aarch64-unknown-linux-gnu jit::tests:: -- --nocapture
+      - name: Run AArch64 driver direct and fork execution tests
+        working-directory: compiler
+        env:
+          COMPILER_TEST_EMULATED_AARCH64: "1"
+        run: cargo test -p compiler --target aarch64-unknown-linux-gnu --test mini_c_cli cli_aarch64_jit_direct_and_fork -- --exact --nocapture
+      - name: Run explicit shared-library import tests
+        working-directory: compiler
+        env:
+          COMPILER_TEST_EMULATED_AARCH64: "1"
+        run: cargo test -p compiler --target aarch64-unknown-linux-gnu --test mini_c_cli cli_aarch64_jit_explicit_shared_library -- --exact --nocapture
+      - name: Run x86 JIT regression tests after shared runtime extraction
+        working-directory: compiler
+        run: cargo test -p compiler-backend-x86 jit::tests:: -- --nocapture
+      - name: Publish exact compiler validation status
+        if: always()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOB_STATUS: ${{ job.status }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          state=success
+          if [[ "$JOB_STATUS" != "success" ]]; then state=failure; fi
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" --method POST \
+            -f state="$state" \
+            -f context="aarch64-jit-runtime" \
+            -f description="AArch64 JIT validation $JOB_STATUS; compiler ${COMPILER_SHA:0:8}" \
+            -f target_url="$RUN_URL"
