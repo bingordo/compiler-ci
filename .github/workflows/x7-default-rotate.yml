@@ -1,0 +1,126 @@
+name: X7 default rotate rollout
+on:
+  pull_request:
+    paths: ['.github/workflows/x7-default-rotate.yml']
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: 9c15509b7938720dea67ea3fcd68709751635a07
+          ssh-key: ${{ secrets.CI_KEY }}
+      - run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 9c15509b7938720dea67ea3fcd68709751635a07
+          git config --global url.https://github.com/.insteadOf ssh://git@github.com/
+          export CARGO_NET_GIT_FETCH_WITH_CLI=true
+          sed -i 's/default = \["x7-rotate-lowering-trial", /default = [/' crates/backend-x86/Cargo.toml
+          cargo build -p compiler --bin compiler
+          cp target/debug/compiler /tmp/compiler-baseline
+          git restore crates/backend-x86/Cargo.toml
+          cargo test -p compiler-backend-x86 --lib -- --skip al05_p16_coverage_guided_native_x86_elf_gas_c11
+          cargo build -p compiler --bin compiler
+          cat > /tmp/rot.c <<'EOF'
+          unsigned int x7_rol32(unsigned int x, unsigned int n) { return (x << n) | (x >> (32 - n)); }
+          unsigned int x7_ror32(unsigned int x, unsigned int n) { return (x >> n) | (x << (32 - n)); }
+          unsigned long x7_shared(unsigned long x, unsigned long n, unsigned long *out) {
+              unsigned long left = x << n;
+              *out = left;
+              return left | (x >> (64 - n));
+          }
+          extern unsigned long barrier(unsigned long);
+          unsigned long x7_pressure(unsigned long x, unsigned long n, const unsigned long *p) {
+              unsigned long v0 = p[0];
+              unsigned long v1 = p[1];
+              unsigned long v2 = p[2];
+              unsigned long v3 = p[3];
+              unsigned long v4 = p[4];
+              unsigned long v5 = p[5];
+              unsigned long v6 = p[6];
+              unsigned long v7 = p[7];
+              unsigned long v8 = p[8];
+              unsigned long v9 = p[9];
+              unsigned long v10 = p[10];
+              unsigned long v11 = p[11];
+              unsigned long v12 = p[12];
+              unsigned long v13 = p[13];
+              unsigned long v14 = p[14];
+              unsigned long v15 = p[15];
+              x = barrier(x);
+              unsigned long result = (x << n) | (x >> (64 - n));
+              result = (result ^ v0) * 33UL;
+              result = (result ^ v1) * 33UL;
+              result = (result ^ v2) * 33UL;
+              result = (result ^ v3) * 33UL;
+              result = (result ^ v4) * 33UL;
+              result = (result ^ v5) * 33UL;
+              result = (result ^ v6) * 33UL;
+              result = (result ^ v7) * 33UL;
+              result = (result ^ v8) * 33UL;
+              result = (result ^ v9) * 33UL;
+              result = (result ^ v10) * 33UL;
+              result = (result ^ v11) * 33UL;
+              result = (result ^ v12) * 33UL;
+              result = (result ^ v13) * 33UL;
+              result = (result ^ v14) * 33UL;
+              result = (result ^ v15) * 33UL;
+              return result;
+          }
+          unsigned long x7_rol(unsigned long x, unsigned long n) { return (x << n) | (x >> (64 - n)); }
+          unsigned long x7_ror(unsigned long x, unsigned long n) { return (x >> n) | (x << (64 - n)); }
+          EOF
+          cat > /tmp/check.c <<'EOF'
+          extern unsigned long x7_rol(unsigned long, unsigned long), x7_ror(unsigned long, unsigned long);
+          extern unsigned int x7_rol32(unsigned int, unsigned int), x7_ror32(unsigned int, unsigned int);
+          extern unsigned long x7_shared(unsigned long, unsigned long, unsigned long *);
+          extern unsigned long x7_pressure(unsigned long, unsigned long, const unsigned long *);
+          unsigned long barrier(unsigned long x) { return x * 17UL; }
+          int main(void) {
+              unsigned long cells[16];
+              for (unsigned j=0; j<16; ++j) cells[j] = 17UL*j + 3;
+
+              unsigned long x=0x9e3779b97f4a7c15UL;
+              for (unsigned i=0; i<1000; ++i) {
+                  x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+                  for (unsigned n=1; n<64; ++n) {
+                      if (x7_rol(x,n) != ((x<<n)|(x>>(64-n)))) return 1;
+                      unsigned long shared;
+                      if (x7_shared(x,n,&shared) != ((x<<n)|(x>>(64-n))) || shared != (x<<n)) return 3;
+                      unsigned long y=barrier(x), result=(y<<n)|(y>>(64-n));
+                      for (unsigned j=0; j<16; ++j) result=(result^cells[j])*33UL;
+                      if (x7_pressure(x,n,cells) != result) return 4;
+                      if (n<32) {
+                          unsigned u=(unsigned)x;
+                          if (x7_rol32(u,n) != ((u<<n)|(u>>(32-n)))) return 5;
+                          if (x7_ror32(u,n) != ((u>>n)|(u<<(32-n)))) return 6;
+                      }
+                      if (x7_ror(x,n) != ((x>>n)|(x<<(64-n)))) return 2;
+                  }
+              }
+              return 0;
+          }
+          EOF
+          target/debug/compiler /tmp/rot.c -O2 --language mini-c --target x86_64 --emit asm -o /tmp/rot.s
+          cat /tmp/rot.s
+          grep -Eq '[[:space:]]rolq[[:space:]]' /tmp/rot.s
+          grep -Eq '[[:space:]]rorq[[:space:]]' /tmp/rot.s
+          grep -Eq '[[:space:]]roll[[:space:]]' /tmp/rot.s
+          grep -Eq '[[:space:]]rorl[[:space:]]' /tmp/rot.s
+          sed -n '/^x7_shared:/,/^[[:space:]]*\.size x7_shared/p' /tmp/rot.s > /tmp/shared.s
+          sed -n '/^x7_pressure:/,/^[[:space:]]*\.size x7_pressure/p' /tmp/rot.s > /tmp/pressure.s
+          grep -q 'shlq' /tmp/shared.s
+          grep -q 'rolq' /tmp/pressure.s
+          grep -Eq '\(%rsp\)' /tmp/pressure.s
+          target/debug/compiler /tmp/rot.c -O2 --language mini-c --target x86_64 --emit obj -o /tmp/rot.o
+          /tmp/compiler-baseline /tmp/rot.c -O2 --language mini-c --target x86_64 --emit obj -o /tmp/baseline.o
+          for file in /tmp/baseline.o /tmp/rot.s /tmp/rot.o; do
+            gcc -O2 /tmp/check.c "$file" -o /tmp/rot-check
+            /tmp/rot-check
+          done
+          for file in /tmp/baseline.o /tmp/rot.o; do
+            echo "X7_ROTATE_SIZE $file"
+            nm -S --size-sort --radix=d "$file"
+            objdump -d --disassemble=x7_pressure "$file"
+          done
