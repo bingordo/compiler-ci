@@ -1,0 +1,73 @@
+name: RV64 R26 target-verified LP64 Mini-C CPP with GNU GCC QEMU
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, 'ci/r26-source-control-flow']
+    paths: ['.github/workflows/verify-r26-source-control-flow.yml']
+permissions:
+  contents: read
+jobs:
+  rv64-source-external-calls:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Permit pinned private frontend checkout
+        uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.CI_KEY }}
+      - name: Trust GitHub SSH host
+        run: ssh-keyscan github.com >> ~/.ssh/known_hosts
+      - name: Checkout exact R26 source
+        uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: 3e9fd73ab8419ea859aea8a3df772055f1d66231
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - name: Fail if compiler source SHA mismatches pin
+        run: test "$(git -C compiler rev-parse HEAD)" = 3e9fd73ab8419ea859aea8a3df772055f1d66231
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Install independent RISC-V C compiler, GNU binutils and QEMU
+        run: |
+          sudo env DEBIAN_FRONTEND=noninteractive timeout 600s apt-get install -y \
+            --no-install-recommends gcc-riscv64-linux-gnu \
+            binutils-riscv64-linux-gnu qemu-user
+      - name: Build compiler and execute source corpus
+        working-directory: compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build -p compiler --bin compiler
+          root=/tmp/r26
+          python3 tools/riscv_control_flow_oracle.py --output "$root"
+          python3 tools/riscv_control_flow_oracle.py --output /tmp/r26-replay
+          diff -qr "$root" /tmp/r26-replay
+          for isa in rv64i rv64izmmul rv64im; do
+            march=$isa
+            if [ "$isa" = rv64izmmul ]; then march=rv64i_zmmul; fi
+            for src in "$root"/flow*_driver.c; do
+              base=${src%_driver.c}
+              target/debug/compiler "$src" --target riscv64 --riscv-isa "$isa" --emit obj -o "$base.o"
+              target/debug/compiler "$src" --target riscv64 --riscv-isa "$isa" --emit asm -o "$base.native.s"
+              riscv64-linux-gnu-as -march="$march" -mabi=lp64 "$base.native.s" -o "$base.gas.o"
+              riscv64-linux-gnu-objcopy -O binary -j .text "$base.o" "$base.bin"
+              riscv64-linux-gnu-objcopy -O binary -j .text "$base.gas.o" "$base.gas.bin"
+              cmp "$base.bin" "$base.gas.bin"
+              riscv64-linux-gnu-gcc -march=rv64im -mabi=lp64 -O2 -ffreestanding -fno-pie -fno-stack-protector -c "$base.c" -o "$base.gcc.o"
+              riscv64-linux-gnu-gcc -march=rv64im -mabi=lp64 -O2 -ffreestanding -fno-pie -fno-stack-protector -c "$root/callee.c" -o "$root/callee.o"
+              riscv64-linux-gnu-as -march=rv64im -mabi=lp64 "$base.s" -o "$base.harness.o"
+              riscv64-linux-gnu-ld -m elf64lriscv -static --no-relax -e _start "$base.harness.o" "$base.o" "$base.gcc.o" "$root/callee.o" -o "$base.elf"
+              echo "Testing $isa $base"
+              timeout 20s qemu-riscv64 "$base.elf"
+            done
+          done
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: r26-reproducer
+          path: /tmp/r26
+          if-no-files-found: warn
+          retention-days: 14
