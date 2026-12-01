@@ -1,50 +1,102 @@
-name: mrustc Rust-to-C regression isolation (#3648)
+name: Cranelift reference mrustc generated-C comparison
 
 on:
   push:
     branches: [ci/bootstrap-rust-translation-regression-3648]
-    paths:
-      - '.github/workflows/mrustc-translation-regression.yml'
-  pull_request:
-    branches: [main]
-    paths:
-      - '.github/workflows/mrustc-translation-regression.yml'
+    paths: ['.github/workflows/mrustc-translation-regression.yml']
 
 permissions:
   contents: read
 
+concurrency:
+  group: mrustc-cranelift-comparison-${{ github.head_ref || inputs.source_ref || 'main' }}
+  cancel-in-progress: true
+
 jobs:
-  compare:
+  probe:
     runs-on: ubuntu-24.04
     timeout-minutes: 145
     steps:
-      - name: Checkout control source
+      - name: Checkout compiler-ci smoke fixtures
         uses: actions/checkout@v4
         with:
-          repository: bingordo/compiler
-          ref: 9a0048acdb8b3b9b51e2caffcafdd9b088a50dfa
-          path: source-control
-          ssh-key: ${{ secrets.CI_KEY }}
           persist-credentials: false
 
-      - name: Checkout reported-failure source
+      - name: Checkout existing Cranelift probe scripts
         uses: actions/checkout@v4
         with:
-          repository: bingordo/compiler
-          ref: 7fc00c603aa052412b6e210b01ee098d33d13fc4
-          path: source-reported-failure
-          ssh-key: ${{ secrets.CI_KEY }}
+          ref: 811056e50c7bf18bddaaa3f0c846736fd8e534d5
           persist-credentials: false
 
-      - name: Checkout proc-macro fix candidate
+      - name: Checkout compiler using existing read-only deploy key
         uses: actions/checkout@v4
         with:
           repository: bingordo/compiler
+          # Test the merged source-verified TypeId adapter (not the old mixed-global
+          # branch) without changing compiler production history.
+          # Manual dispatch can still select any explicit source_ref.
           ref: 8831c46971b763622a18c1f02b107405e6fd3892
-          path: source-current-main
+          path: compiler
           ssh-key: ${{ secrets.CI_KEY }}
           persist-credentials: false
 
+      - name: Resolve exact frontend source pins from checked-out compiler
+        id: frontend-pins
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          from pathlib import Path
+          import re
+          import tomllib
+
+          with Path("compiler/crates/driver/Cargo.toml").open("rb") as f:
+              driver = tomllib.load(f)["dependencies"]
+          with Path("compiler/tools/mini-c-driver/Cargo.toml").open("rb") as f:
+              mini = tomllib.load(f)["dependencies"]
+          # The Mini-C syntax/sema crates moved into a separate workspace.
+          # The main driver preprocessor may use a DIFFERENT pinned revision.
+          def pin(deps, crate, repo):
+              dep = deps[crate]
+              assert dep["git"] == f"ssh://git@github.com/bingordo/{repo}.git"
+              sha = dep["rev"]
+              assert re.fullmatch(r"[0-9a-f]{40}", sha), (crate, sha)
+              return sha
+          oberon = pin(driver, "oberon-front-ir", "oberon")
+          preprocessor = pin(driver, "mini-c-preprocess", "mini-c")
+          syntax = pin(mini, "mini-c-syntax", "mini-c")
+          sema = pin(mini, "mini-c-sema", "mini-c")
+          assert syntax == sema, "Mini-C syntax/sema must use one source revision"
+          assert driver["mini-c-preprocess"]["features"] == ["internal-rcc"]
+          print(f"oberon_sha={oberon}")
+          print(f"mini_c_frontend_sha={syntax}")
+          print(f"mini_c_preprocess_sha={preprocessor}")
+          PY
+
+      - name: Checkout pinned Oberon frontend source
+        uses: actions/checkout@v4
+        with:
+          repository: bingordo/oberon
+          ref: ${{ steps.frontend-pins.outputs.oberon_sha }}
+          path: oberon
+          persist-credentials: false
+
+      - name: Checkout pinned Mini-C frontend source
+        uses: actions/checkout@v4
+        with:
+          repository: bingordo/mini-c
+          ref: ${{ steps.frontend-pins.outputs.mini_c_preprocess_sha }}
+          path: mini-c
+          persist-credentials: false
+      - name: Checkout compiler-pinned Mini-C for generated-C compatibility audit
+        uses: actions/checkout@v4
+        with:
+          repository: bingordo/mini-c
+          # Use precisely the grammar and checker revision required by the
+          # bootstrapped driver rather than a historical parser snapshot.
+          ref: ${{ steps.frontend-pins.outputs.mini_c_frontend_sha }}
+          path: mini-c-compat
+          persist-credentials: false
       - name: Checkout pinned mrustc
         uses: actions/checkout@v4
         with:
@@ -115,39 +167,16 @@ jobs:
           command -v cargo
           command -v python3
 
-      - name: Provision registry dependencies before expensive bootstrap
+      - name: Record reproducibility inputs and target crates
         shell: bash
-        working-directory: mrustc
         run: |
           set -euo pipefail
-          source="../source-current-main"
-          vendor="$RUNNER_TEMP/compiler-vendor"
-          # Seed only the crates in this bootstrap sequence. Vendoring the
-          # full compiler workspace would also resolve private Git frontends
-          # used only by the final driver, which minicargo does not need here.
-          seed="$RUNNER_TEMP/compiler-bootstrap-vendor-seed"
-          absolute_source="$(realpath "$source")"
-          mkdir -p "$seed/src"
-          cat > "$seed/Cargo.toml" <<EOF
-          [package]
-          name = "compiler-bootstrap-vendor-seed"
-          version = "0.1.0"
-          edition = "2021"
-          [dependencies]
-          # Match the libc version shipped with the Rust 1.90 bootstrap toolchain.
-          libc = "=0.2.174"
-          compiler-backend = { path = "$absolute_source/crates/backend" }
-          compiler-backend-x86 = { path = "$absolute_source/crates/backend-x86" }
-          compiler-backend-aarch64 = { path = "$absolute_source/crates/backend-aarch64" }
-          compiler-backend-riscv64 = { path = "$absolute_source/crates/backend-riscv64" }
-          compiler-backend-wasm = { path = "$absolute_source/crates/backend-wasm" }
-          compiler-lto-plugin-core = { path = "$absolute_source/crates/lto-plugin-core" }
-          EOF
-          printf 'fn main() {}\n' > "$seed/src/main.rs"
-          cargo generate-lockfile --manifest-path "$seed/Cargo.toml"
-          cargo vendor --locked --manifest-path "$seed/Cargo.toml" --versioned-dirs "$vendor" \
-            > "$RUNNER_TEMP/cargo-vendor-config.txt"
-          echo "vendored_crates=$(find "$vendor" -mindepth 2 -maxdepth 2 -name Cargo.toml | wc -l)" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "Compiler SHA: $(git -C compiler rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+          echo "mrustc SHA: $(git -C mrustc rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+          echo "Host: $(uname -m) / $(lsb_release -rs)" >> "$GITHUB_STEP_SUMMARY"
+          echo "Rust crate editions:" >> "$GITHUB_STEP_SUMMARY"
+          grep -Rh '^edition[[:space:]]*=' compiler/crates/*/Cargo.toml | sort | uniq -c >> "$GITHUB_STEP_SUMMARY"
+          echo "First target: compiler-ir (no frontend dependency); then compiler-opt, backend, driver." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Build mrustc and matching Rust 1.90 libraries
         id: toolchain
@@ -187,8 +216,13 @@ jobs:
             mrustc/output-1.90.0
           key: mrustc-bootstrap-hygiene-v2-${{ runner.os }}-ubuntu2404-rust190-${{ steps.mrustc-revision.outputs.sha }}
 
+      - name: Snapshot C files before translation
+        shell: bash
+        run: |
+          find mrustc -type f -name '*.c' -printf '%P\n' | LC_ALL=C sort > "$RUNNER_TEMP/mrustc-c-before.txt"
 
-      - name: Compare three pinned compiler-ir revisions with identical mrustc
+      - name: Attempt compiler-ir Rust-to-C emission
+        id: translate
         shell: bash
         working-directory: mrustc
         env:
@@ -199,168 +233,195 @@ jobs:
           CC: gcc
         run: |
           set -euo pipefail
-          status=0
-          echo '## Rust-to-C and GCC compilation isolation' >> "$GITHUB_STEP_SUMMARY"
-          echo "mrustc SHA: $(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
-          for spec in 'control:9a0048acdb8b3b9b51e2caffcafdd9b088a50dfa' 'reported-failure:7fc00c603aa052412b6e210b01ee098d33d13fc4' 'current-main:8831c46971b763622a18c1f02b107405e6fd3892'; do
-            name=${spec%%:*}
-            sha=${spec#*:}
-            source="../source-$name"
-            test "$(git -C "$source" rev-parse HEAD)" = "$sha"
-            out="output-isolation-$name"
-            log="$RUNNER_TEMP/translation-$name.log"
-            start=$SECONDS
-            rc=0
-            timeout --signal=TERM --kill-after=10s 18m bin/minicargo \
-              -L output-1.90.0 -o "$out" "$source/crates/ir" > "$log" 2>&1 || rc=$?
-            python3 - "$name" "$sha" "$rc" "$((SECONDS-start))" "$out" "$log" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
-          import pathlib, re, sys
-          name, sha, rc, elapsed, out, log = sys.argv[1:]
-          files = [p for p in pathlib.Path(out).rglob("*.c") if p.is_file()]
-          libs = [p for p in pathlib.Path(out).rglob("*.rlib") if p.is_file()]
-          print(f"case={name} compiler={sha} exit={rc} seconds={elapsed} generated_c_count={len(files)} generated_c_bytes={sum(p.stat().st_size for p in files)} rlib_count={len(libs)}")
-          # Never export source, captured diagnostics, names, paths or private objects.
-          report = pathlib.Path(log).read_text(errors="replace")
-          categories = {
-              "rust_parse": r"parse error|unexpected token|expected token|unexpected end",
-              "rust_resolve": r"unresolved|failed to resolve|cannot find|unable to resolve",
-              "rust_typecheck": r"type mismatch|typecheck|type check|trait bound|not implemented for",
-              "rust_mir": r"MIR.*(?:error|panic|invalid)|(?:error|panic|invalid).*MIR",
-              "rust_unimplemented": r"TODO|unimplemented|not implemented",
-              "rust_panic": r"panicked|assertion failed|internal compiler error|BUG:",
-              "gcc_error": r"gcc: (?:fatal )?error|fatal error:|compilation terminated|undefined reference",
-              "process_failure": r"segmentation fault|killed|signal [0-9]+|out of memory",
-              "cargo_manifest": r"manifest|dependency.*(?:error|failed)|failed to load",
-          }
-          for key, pattern in categories.items():
-              count = len(re.findall(pattern, report, re.I))
-              if count:
-                  print(f"category={key} matches={count}")
-          # Distinguish the compiler process, host C compiler and dependency
-          # manager without publishing source-bearing log text.
-          for stage,pattern in {
-              "mrustc":r"\bmrustc\b",
-              "minicargo":r"\bminicargo\b",
-              "gcc":r"\b(?:gcc|cc1|collect2)\b",
-              "codegen":r"codegen|code generation|trans(?:lation|_codegen)",
-              "assertion":r"assertion failed|Assertion .* failed",
-              "segfault":r"segmentation fault|SIGSEGV|signal\s+11",
-              "abort":r"SIGABRT|aborted|signal\s+6",
-              "killed":r"SIGKILL|signal\s+9|\bkilled\b",
-              "stack":r"stack overflow|stack exhaustion",
-          }.items():
-              if re.search(pattern,report,re.I):
-                  print(f"detail={stage}")
-          for n in sorted(set(re.findall(r"\b(?:signal|exit code|exit status|status code)\s*[:=]?\s*(\d{1,3})\b",report,re.I))):
-              print(f"reported_process_status={n}")
-          print("log_bytes="+str(len(report.encode())))
-          PY
-            # A failed historical candidate is diagnostic evidence; the control
-            # and current main must both succeed for this experiment to pass.
-            if [[ "$name" != reported-failure ]] && [[ "$rc" != 0 ]]; then
-              status=1
-            fi
-            if [[ "$rc" == 0 ]] && ! find "$out" -type f -name '*.c' -print -quit | grep -q .; then
-              echo "case=$name missing_generated_c=1" | tee -a "$GITHUB_STEP_SUMMARY"
-              status=1
-            fi
-            rm -rf -- "$out" "$log"
-          done
-          exit "$status"
-
-      - name: Build subsequent compiler workspace crates with patched mrustc
-        if: always() && steps.toolchain.outcome == 'success'
-        shell: bash
-        working-directory: mrustc
-        env:
-          RUSTC_VERSION: '1.90.0'
-          MRUSTC_TARGET_VER: '1.90'
-          OUTDIR_SUF: '-1.90.0'
-          PARLEVEL: '2'
-          CC: gcc
-        run: |
-          set -euo pipefail
-          source="../source-current-main"
-          out="output-bootstrap"
-          vendor="$RUNNER_TEMP/compiler-vendor"
-          mkdir -p "$out"
-          echo '## Subsequent compiler workspace bootstrap' >> "$GITHUB_STEP_SUMMARY"
-          echo "mrustc SHA: $(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
-          # compiler-ir was independently proven in the preceding core-capture
-          # replay. Rebuild it into the persistent layer directory, then build
-          # workspace members in dependency order.
-          for crate in ir opt backend backend-x86 backend-aarch64 backend-riscv64 backend-wasm lto-plugin-core; do
-            echo "Building compiler-$crate"
-            start=$SECONDS
-            timeout --signal=TERM --kill-after=10s 18m bin/minicargo \
-              --vendor-dir "$vendor" -L output-1.90.0 -L "$out" -o "$out" "$source/crates/$crate"
-            echo "crate=compiler-$crate result=success seconds=$((SECONDS-start))" | tee -a "$GITHUB_STEP_SUMMARY"
-          done
-          echo "workspace_crates_built=8" | tee -a "$GITHUB_STEP_SUMMARY"
-          find "$out" -maxdepth 1 -type f \( -name '*.rlib' -o -name '*plugin' \) -printf '%f %s bytes\n' | sort | tee -a "$GITHUB_STEP_SUMMARY"
-
-      - name: Capture Linux core dumps for failing mrustc process tree
-        if: failure() && steps.toolchain.outcome == 'success'
-        shell: bash
-        working-directory: mrustc
-        env:
-          RUSTC_VERSION: '1.90.0'
-          MRUSTC_TARGET_VER: '1.90'
-          OUTDIR_SUF: '-1.90.0'
-          PARLEVEL: '2'
-          CC: gcc
-        run: |
-          set -uo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends gdb
-          core_dir="$RUNNER_TEMP/core-debug"
-          mkdir -p "$core_dir"
-          file bin/mrustc | tee "$core_dir/mrustc-binary.txt"
-          readelf -S bin/mrustc | grep -E '\.debug_(info|line|frame)' | tee -a "$core_dir/mrustc-binary.txt" || true
-          cp --preserve=mode,timestamps bin/mrustc "$core_dir/mrustc"
-          chmod 0777 "$core_dir"
-          echo "core_rlimit_before=$(ulimit -c)" | tee "$core_dir/metadata.txt"
-          ulimit -c unlimited
-          echo "core_rlimit_after=$(ulimit -c)" | tee -a "$core_dir/metadata.txt"
-          echo "core_pattern_before=$(cat /proc/sys/kernel/core_pattern)" | tee -a "$core_dir/metadata.txt"
-          pattern="$core_dir/core.%e.%p.%t"
+          # This is deliberately a bounded first-crate feasibility probe, not
+          # an assertion that the full Cargo workspace is supported.
           set +e
-          printf '%s\n' "$pattern" | sudo tee /proc/sys/kernel/core_pattern >/dev/null 2>"$core_dir/core-pattern-error.txt"
-          pattern_rc=$?
-          set -e
-          echo "core_pattern_write_exit=$pattern_rc" | tee -a "$core_dir/metadata.txt"
-          if [[ -s "$core_dir/core-pattern-error.txt" ]]; then sed -n '1,3p' "$core_dir/core-pattern-error.txt" | sed 's/^/core_pattern_error= /' | tee -a "$core_dir/metadata.txt"; fi
-          echo "core_pattern_after=$(cat /proc/sys/kernel/core_pattern)" | tee -a "$core_dir/metadata.txt"
-          # Do not run under strace: ptrace can suppress normal kernel core dumps.
-          set +e
-          timeout --signal=TERM --kill-after=10s 15m bin/minicargo -L output-1.90.0 -o output-core ../source-current-main/crates/ir > "$core_dir/minicargo-output.log" 2>&1
+          # minicargo's positional argument is the crate DIRECTORY, not Cargo.toml.
+          # Share one fresh per-run directory across all compiler crate probes.
+          # minicargo can now reuse compiler-ir and other completed dependencies.
+          # Do not persist private generated C/rlibs in public Actions caches.
+          timeout --signal=TERM --kill-after=10s 20m bin/minicargo \
+            -L output-1.90.0 -o output-compiler-bootstrap \
+            ../compiler/crates/ir > "$RUNNER_TEMP/mrustc-probe.log" 2>&1
           rc=$?
           set -e
-          echo "minicargo_exit=$rc" | tee -a "$core_dir/metadata.txt"
-          find "$core_dir" -maxdepth 1 -type f -printf '%f %s bytes\n' | sort | tee -a "$core_dir/metadata.txt"
-          found=0
-          for core in "$core_dir"/core.*; do
-            [[ -f "$core" ]] || continue
-            found=1
-            case "$(basename "$core")" in
-              core.mrustc.*) exe="bin/mrustc" ;;
-              core.minicargo.real.*|core.minicargo.*) exe="bin/minicargo" ;;
-              *) exe="" ;;
-            esac
-            if [[ -n "$exe" && -x "$exe" ]]; then
-              gdb -q -nx -batch "$exe" "$core" -ex 'set pagination off' -ex 'set print frame-arguments none' -ex 'info files' -ex 'info sharedlibrary' -ex 'thread apply all bt 60' > "$core.gdb.txt" 2>&1 || true
-            else
-              echo "No matching executable identified for $(basename "$core")" > "$core.gdb.txt"
-            fi
-          done
-          echo "core_files_found=$found" | tee -a "$core_dir/metadata.txt"
-          exit 0
+          echo "mrustc/minicargo exit code: $rc" >> "$GITHUB_STEP_SUMMARY"
+          find . -type f -name '*.c' -printf '%P\n' | LC_ALL=C sort > "$RUNNER_TEMP/mrustc-c-after.txt"
+          # Before-snapshot is relative to mrustc/; after-snapshot is also
+          # relative to mrustc/, avoiding false differences from prefix changes.
+          comm -13 "$RUNNER_TEMP/mrustc-c-before.txt" "$RUNNER_TEMP/mrustc-c-after.txt" > "$RUNNER_TEMP/mrustc-c-new.txt"
+          echo "New C files from attempted translation: $(wc -l < "$RUNNER_TEMP/mrustc-c-new.txt")" >> "$GITHUB_STEP_SUMMARY"
+          echo "All C files (includes prebuilt Rust stdlib): $(wc -l < "$RUNNER_TEMP/mrustc-c-after.txt")" >> "$GITHUB_STEP_SUMMARY"
+          # Do not print private compiler source or raw diagnostics into public CI.
+          python3 - "$RUNNER_TEMP/mrustc-probe.log" "$GITHUB_STEP_SUMMARY" <<'PY'
+          import pathlib, re, sys
+          log = pathlib.Path(sys.argv[1]).read_text(errors="replace")
+          categories = {
+              "manifest or dependency resolution": r"failed to (load|parse|select|resolve)|dependency|manifest",
+              "missing files or paths": r"No such file|not found|cannot open",
+              "unsupported Rust feature": r"unsupported|not implemented|unimplemented|TODO",
+              "type or parsing error": r"parse error|type error|error:|ERROR:",
+              "compiler crash": r"SIGSEGV|segmentation fault|panic|assertion failed",
+              "GCC diagnostic": r"gcc: error|fatal error:|compilation terminated",
+          }
+          print("Diagnostic categories (counts; non-exclusive):", file=open(sys.argv[2], "a"))
+          with open(sys.argv[2], "a") as out:
+              for name, pattern in categories.items():
+                  print(f"- {name}: {len(re.findall(pattern, log, re.I))}", file=out)
+          PY
+          echo "Target translation must succeed before GCC syntax and object tests run." >> "$GITHUB_STEP_SUMMARY"
+          if (( rc != 0 )); then
+            # Only show a bounded, non-source-bearing summary here. Private
+            # diagnostics remain in the runner temp log.
+            echo "minicargo failed; inspect diagnostic categories above." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "probe_exit=$rc" >> "$GITHUB_OUTPUT"
+          # A nonzero exit is a real failed acceptance gate, not a green probe.
+          exit "$rc"
 
-      - name: Upload core dump and GDB backtraces
-        if: always()
-        uses: actions/upload-artifact@v4
+      - name: Generate small real mrustc compiler-ir executable C as reduction seed
+        if: always() && steps.translate.outcome == 'success'
+        shell: bash
+        working-directory: mrustc
+        env:
+          RUSTC_VERSION: '1.90.0'
+          MRUSTC_TARGET_VER: '1.90'
+          OUTDIR_SUF: '-1.90.0'
+          PARLEVEL: '2'
+          CC: gcc
+        run: |
+          set -euo pipefail
+          timeout --signal=TERM --kill-after=10s 15m bin/minicargo \
+            -L output-1.90.0 -o output-compiler-bootstrap \
+            ../bootstrap/mrustc-gcc-smoke > "$RUNNER_TEMP/mrustc-small-smoke.log" 2>&1
+          # The compiler-ir library alone emits a 65+ MB file. This
+          # source-owned public executable smoke emits a much smaller C unit
+          # without compiling the unrelated optimizer, backends, or driver.
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          from pathlib import Path
+          units=[p.stat().st_size for p in Path("output-compiler-bootstrap").rglob("*.c") if p.is_file() and p.stat().st_size]
+          assert len(units) >= 2, "expected library C plus executable C"
+          print("Generated-C unit count:", len(units))
+          print("Smallest generated-C bytes:", min(units))
+          assert min(units) < 1024*1024, "missing <1MiB executable seed"
+          PY
+
+
+
+      - name: Build and probe Mini-C Cranelift reference
+        id: minic-clif
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.99.1 --profile minimal > "$RUNNER_TEMP/clif-rust.log" 2>&1
+          set +e
+          cargo +1.99.1 build --release --manifest-path mini-c-compat/Cargo.toml -p mini-c-cranelift --no-default-features > "$RUNNER_TEMP/minic-clif-build.log" 2>&1
+          rc=$?
+          set -e
+          echo "MINIC_CLIF_BUILD_EXIT=$rc"
+          if (( rc != 0 )); then
+            grep -oE 'error\[E[0-9]{4}\]' "$RUNNER_TEMP/minic-clif-build.log" | sort -u || true
+            exit "$rc"
+          fi
+          python3 bootstrap/probe-mrustc-cranelift-reference.py minic "$PWD/mini-c-compat/target/release/mini-c-cranelift" "$PWD/mrustc/output-compiler-bootstrap"
+
+
+      - name: Checkout Mini-C type-only qualifier candidate independently of compiler pin
+        uses: actions/checkout@v4
         with:
-          name: mrustc-core-debug-${{ github.run_id }}
-          path: ${{ runner.temp }}/core-debug/
-          if-no-files-found: warn
-          retention-days: 3
+          repository: bingordo/mini-c
+          ref: 9924b8cc54211d59c20632951788e1ab40bff0ea
+          path: mini-c-current
+          persist-credentials: false
+
+      - name: Compare current Mini-C parser and Cranelift against real C and public headers
+        id: minic-current
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.99.1 build --release --manifest-path mini-c-current/Cargo.toml -p mini-c-cranelift -p mini-c --no-default-features > "$RUNNER_TEMP/minic-current-build.log" 2>&1 || {
+            echo "MINIC_CURRENT_BUILD_EXIT=1"
+            grep -oE 'error\[E[0-9]{4}\]' "$RUNNER_TEMP/minic-current-build.log" | sort -u || true
+            exit 1
+          }
+          echo "MINIC_CURRENT_BUILD_EXIT=0"
+          cargo +1.99.1 test --manifest-path mini-c-current/Cargo.toml -p mini-c-sema gnu_member_alignment_checks_natural_target_layout -- --nocapture
+          cargo +1.99.1 test --manifest-path mini-c-current/Cargo.toml -p mini-c-sema atomic_single_byte_aggregate_declarations_are_layout_checked -- --nocapture
+          cargo +1.99.1 test --manifest-path mini-c-current/Cargo.toml -p mini-c-cranelift --no-default-features --test c11_atomic_rejection
+          # Public GCC header only: identify the exact atomic typedef at the first semantic rejection.
+          printf '#include <stdatomic.h>\n' > "$RUNNER_TEMP/public-atomic.c"
+          gcc -std=gnu11 -E -P -x c "$RUNNER_TEMP/public-atomic.c" > "$RUNNER_TEMP/public-atomic.i"
+          grep -nE 'typedef.*_Atomic|_Atomic.*atomic_' "$RUNNER_TEMP/public-atomic.i" | head -n 60
+          python3 - <<'PY'
+          import subprocess,tempfile
+          from pathlib import Path
+          driver=Path("mini-c-current/target/release/mini-c-cranelift").resolve()
+          cases={
+              "stddef":"#include <stddef.h>\nint test(void){return 42;}\n",
+              "stdint":"#include <stdint.h>\nint test(void){return 42;}\n",
+              "stdatomic":"#include <stdatomic.h>\nint test(void){return 42;}\n",
+              "stdlib":"#include <stdlib.h>\nint test(void){return 42;}\n",
+              "gnu_tls_decl":"#include <setjmp.h>\nextern __thread jmp_buf *panic_target;\nextern __thread void *panic_value;\nint test(void){return 42;}\n",
+              "c11_tls_decl":"extern _Thread_local int counter;\nint test(void){return 42;}\n",
+              "gnu_tls_access":"__thread int counter=7;\nint test(void){return ++counter;}\n",
+              **{name.replace("/","_").replace(".","_"):"#include <"+name+">\nint test(void){return 42;}\n" for name in ("stdio.h","string.h","stdbool.h","assert.h","limits.h","errno.h","setjmp.h","math.h","unistd.h","time.h","stdarg.h","sys/types.h","sys/stat.h")},
+              "aligned_member":"struct X { char a; long b __attribute__((__aligned__(16))); };\nint test(void){return sizeof(struct X)==32;}\n",
+              "alignof_member":"struct X { char a; long b __attribute__((__aligned__(__alignof__(long)))); };\nint test(void){return sizeof(struct X)==16;}\n",
+          }
+          with tempfile.TemporaryDirectory() as d:
+              for name,source in cases.items():
+                  p=Path(d)/"probe.c"; p.write_text(source)
+                  out=Path(d)/"probe.o";out.unlink(missing_ok=True)
+                  r=subprocess.run([str(driver),"-std=gnu11","--cpp=cc","--emit-obj",str(out),str(p)],capture_output=True,text=True,timeout=60)
+                  print(f"PUBLIC_CURRENT_{name.upper()}_EXIT={r.returncode}",flush=True)
+                  # Public, synthetic inputs only; no private C diagnostics.
+                  for line in r.stderr.splitlines()[:3]:
+                      print(f"PUBLIC_CURRENT_{name.upper()}_DIAG={line[:300]}",flush=True)
+          PY
+          python3 bootstrap/probe-mrustc-cranelift-reference.py minic "$PWD/mini-c-current/target/release/mini-c-cranelift" "$PWD/mrustc/output-compiler-bootstrap" -std=gnu11
+
+      - name: Checkout exact EDG callable source
+        uses: actions/checkout@v4
+        with:
+          repository: bingundu/edgcpp
+          ref: b195677be8b9b56c8337afad6be8064d21a54082
+          path: edgcpp
+          persist-credentials: false
+
+      - name: Checkout exact EDG bridge
+        uses: actions/checkout@v4
+        with:
+          repository: bingordo/edgcpp-rust
+          ref: ebc85760134b50b477d0466a4d5bcd967a0c3cad
+          path: edgcpp-rust
+          persist-credentials: false
+
+      - name: Build and probe EDG Cranelift reference
+        id: edg-clif
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +e
+          timeout --signal=TERM --kill-after=20s 35m docker run --rm --entrypoint /bin/bash \
+            -v "$PWD:/workspace" -v "$RUNNER_TEMP:/audit-tmp" \
+            ghcr.io/edgcpp/ci-runner@sha256:14b3948c2ce12cfa5472e5a6c468393d15426f3a67685cc35d830ea5db2acdf8 \
+            -euo pipefail /workspace/bootstrap/run-mrustc-edg-cranelift.sh > "$RUNNER_TEMP/edg-clif.log" 2>&1
+          rc=$?
+          set -e
+          echo "EDG_CLIF_PROBE_EXIT=$rc"
+          grep -E '^CLIF_MODE=edg SAMPLE=[01] BYTES=[0-9]+ GCC_EXIT=-?[0-9]+ CLIF_EXIT=-?[0-9]+ ELF=[01] SECONDS=[0-9.]+$|^CLIF_DIAG_IDS=([PLST][0-9]{4}(,|$))*$|^CLIF_DIAG_CATEGORIES=([a-z]+(,|$))*$' "$RUNNER_TEMP/edg-clif.log" || true
+          grep -oE 'error\[E[0-9]{4}\]' "$RUNNER_TEMP/edg-clif.log" | sort -u || true
+          grep -E '^DIAG_TAG=(stdatomic|stddef|stdint|stdlib|atomic_type|gnu_attribute|unsupported_type|unsupported_builtin|unsupported_declaration|unsupported_argument|unsupported_parameter|unsupported_global|unsupported_record|unsupported_op|unknown_type)$' "$RUNNER_TEMP/edg-clif.log" || true
+          exit "$rc"
+
+      - name: Require both reference probe outcomes
+        if: always()
+        run: |
+          echo "Mini-C Cranelift: ${{ steps.minic-clif.outcome }}"
+          echo "EDG Cranelift: ${{ steps.edg-clif.outcome }}"
+          test "${{ steps.minic-clif.outcome }}" = success
+          test "${{ steps.edg-clif.outcome }}" = success
+          test "${{ steps.minic-current.outcome }}" = success
