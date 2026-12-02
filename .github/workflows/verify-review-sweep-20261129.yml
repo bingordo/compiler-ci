@@ -1,0 +1,97 @@
+name: Review sweep crate verification
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/verify-review-sweep-20261129.yml'
+  workflow_dispatch:
+    inputs:
+      compiler_ref:
+        description: Exact compiler commit or branch to verify
+        required: true
+        type: string
+        default: ee1dbf17ebfe57495b14f9fab75cccc940a0bb94
+permissions:
+  contents: read
+concurrency:
+  group: review-sweep-${{ inputs.compiler_ref || github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+jobs:
+  crates:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: IR
+            args: -p compiler-ir
+          - name: Optimizer
+            args: -p compiler-opt
+          - name: Shared backend
+            args: -p compiler-backend
+          - name: x86 backend
+            args: -p compiler-backend-x86
+          - name: AArch64 backend
+            args: -p compiler-backend-aarch64
+          - name: Wasm backend
+            args: -p compiler-backend-wasm
+          - name: RISC-V backend
+            args: -p compiler-backend-riscv64
+    steps:
+      - name: Checkout exact compiler source
+        uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: ${{ inputs.compiler_ref || 'ee1dbf17ebfe57495b14f9fab75cccc940a0bb94' }}
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - name: Confirm tested compiler revision
+        run: git -C compiler rev-parse HEAD | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Restrict workspace to core and backend crates
+        working-directory: compiler
+        run: |
+          # The driver's private frontends are validated by the driver job; the
+          # core workspace must not need them to resolve.
+          cat > Cargo.toml <<'EOF'
+          [workspace]
+          resolver = "2"
+          members = ["crates/ir","crates/ir-macros","crates/opt","crates/backend","crates/backend-x86","crates/backend-aarch64","crates/backend-wasm","crates/backend-riscv64"]
+          EOF
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: compiler -> target
+          shared-key: review-sweep-v2
+          cache-on-failure: true
+      - name: Test ${{ matrix.name }}
+        working-directory: compiler
+        run: cargo test --no-fail-fast ${{ matrix.args }}
+  driver:
+    name: Driver build with pinned frontends
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout exact compiler source
+        uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: ${{ inputs.compiler_ref || 'ee1dbf17ebfe57495b14f9fab75cccc940a0bb94' }}
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - name: Confirm tested compiler revision
+        run: git -C compiler rev-parse HEAD | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Fetch pinned public frontends over HTTPS
+        run: git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: compiler -> target
+          shared-key: review-sweep-driver-v2
+          cache-on-failure: true
+      - name: Build driver
+        working-directory: compiler
+        run: cargo build -p compiler --bin compiler
