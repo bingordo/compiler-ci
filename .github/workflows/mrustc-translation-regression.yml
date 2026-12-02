@@ -312,6 +312,31 @@ jobs:
 
 
 
+      - name: Expand safe diagnostic classification
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path("bootstrap/probe-mrustc-cranelift-reference.py")
+          s=p.read_text()
+          anchor='        codes = sorted('
+          pos=s.index(anchor)
+          s=s[:pos]+'''        for tag, pattern in {
+                      "atomic": r"atomic", "statement_expression": r"statement.expression",
+                      "auto_type": r"auto.type", "alignment": r"align",
+                      "int128": r"128", "aggregate": r"aggregate|struct|union",
+                      "initializer": r"initializ", "tls": r"thread.local|TLS",
+                      "function_pointer": r"function.pointer", "variadic": r"variadic|varargs",
+                      "cast": r"cast|conversion", "builtin": r"builtin",
+                      "expression": r"expression", "instruction": r"instruction",
+                      "type": r"type", "lowering": r"lower", "link": r"link",
+                  }.items():
+                      if re.search(pattern, msg, re.I):
+                          print("FEATURE_TAG="+tag, flush=True)
+          '''+s[pos:]
+          p.write_text(s)
+          PY
+
       - name: Build and probe Mini-C Cranelift reference
         id: minic-clif
         continue-on-error: true
@@ -393,11 +418,20 @@ jobs:
           path: edgcpp
           persist-credentials: false
 
+      - name: Resolve EDG bridge pin
+        id: edg-pin
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import tomllib
+          with open("compiler/tools/edg-driver/Cargo.toml","rb") as f:
+              print("sha="+tomllib.load(f)["dependencies"]["edgcpp"]["rev"])
+          PY
+
       - name: Checkout exact EDG bridge
         uses: actions/checkout@v4
         with:
           repository: bingordo/edgcpp-rust
-          ref: ebc85760134b50b477d0466a4d5bcd967a0c3cad
+          ref: ${{ steps.edg-pin.outputs.sha }}
           path: edgcpp-rust
           persist-credentials: false
 
@@ -415,6 +449,10 @@ jobs:
           rc=$?
           set -e
           echo "EDG_CLIF_PROBE_EXIT=$rc"
+          grep -E "^FEATURE_TAG=[a-z0-9_]+$" "$RUNNER_TEMP/edg-clif.log" || true
+          for tag in "dubious ownership" "commit=" "checksum" "CMake Error" "failed to download" "failed to select" "failed to compile" "Permission denied"; do
+            if grep -Fq "$tag" "$RUNNER_TEMP/edg-clif.log"; then echo "EDG_STAGE_TAG=$tag"; fi
+          done
           grep -E '^CLIF_MODE=edg SAMPLE=[01] BYTES=[0-9]+ GCC_EXIT=-?[0-9]+ CLIF_EXIT=-?[0-9]+ ELF=[01] SECONDS=[0-9.]+$|^CLIF_DIAG_IDS=([PLST][0-9]{4}(,|$))*$|^CLIF_DIAG_CATEGORIES=([a-z]+(,|$))*$' "$RUNNER_TEMP/edg-clif.log" || true
           grep -oE 'error\[E[0-9]{4}\]' "$RUNNER_TEMP/edg-clif.log" | sort -u || true
           grep -E '^DIAG_TAG=(stdatomic|stddef|stdint|stdlib|atomic_type|gnu_attribute|unsupported_type|unsupported_builtin|unsupported_declaration|unsupported_argument|unsupported_parameter|unsupported_global|unsupported_record|unsupported_op|unknown_type)$' "$RUNNER_TEMP/edg-clif.log" || true
