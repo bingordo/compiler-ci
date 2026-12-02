@@ -1,0 +1,66 @@
+name: Crash symbol latency candidate 4202
+on:
+  pull_request:
+    paths: ['.github/workflows/verify-4202-crash-symbols.yml']
+permissions:
+  contents: read
+jobs:
+  crash-symbols:
+    if: github.head_ref == 'ci/4202-crash-symbol-validation'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    steps:
+      - uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.CI_KEY }}
+      - run: ssh-keyscan github.com >> ~/.ssh/known_hosts
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: d29d00112d36b843213839dd9df28b5fd83fcbf9
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Fatal signal and allocator reentrancy regressions
+        working-directory: compiler
+        run: |
+          set -euxo pipefail
+          test "$(git rev-parse HEAD)" = d29d00112d36b843213839dd9df28b5fd83fcbf9
+          cargo test -p compiler-backend --test host_stack -- --nocapture
+      - name: Startup timing and unchanged code generation
+        if: matrix.runner == 'ubuntu-24.04'
+        working-directory: compiler
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG: '2'
+        run: |
+          set -euxo pipefail
+          cargo build -p compiler --bin compiler
+          cargo build --release -p compiler --bin compiler
+          python3 tools/riscv_control_flow_oracle.py --output /tmp/r26
+          python3 - <<'PY'
+          import subprocess, time, statistics, pathlib, math
+          root=pathlib.Path("/tmp/r26")
+          source=root/"flow0_driver.c"
+          for mode in ("debug","release"):
+              exe=f"target/{mode}/compiler"
+              for name, args in [
+                  ("help",["--help"]),
+                  ("rv64",[str(source),"--target","riscv64","--riscv-isa","rv64i","--emit","obj"]),
+                  ("x86",[str(source),"--target","x86_64","--emit","obj"]),
+              ]:
+                  for flag in ([],["--no-crash-handler"]):
+                      samples=[]
+                      for i in range(21):
+                          cmd=[exe,*flag,*args]
+                          if name!="help": cmd+=["-o",str(root/("off.o" if flag else "on.o"))]
+                          t=time.perf_counter()
+                          subprocess.run(cmd,check=True,stdout=subprocess.DEVNULL)
+                          if i: samples.append((time.perf_counter()-t)*1000)
+                      print(mode,name,flag or "default","median_ms",statistics.median(samples),"p95_ms",sorted(samples)[math.ceil(.95*len(samples))-1],flush=True)
+                  if name!="help": assert (root/"on.o").read_bytes()==(root/"off.o").read_bytes()
+          PY
