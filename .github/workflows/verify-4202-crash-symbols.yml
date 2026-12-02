@@ -1,14 +1,18 @@
-name: Crash and assembler integration candidate 4202
+name: Crash symbol integration on current main
 on:
   pull_request:
     paths: ['.github/workflows/verify-4202-crash-symbols.yml']
 permissions:
   contents: read
 jobs:
-  combined:
+  crash:
     if: github.head_ref == 'ci/4202-crash-symbol-validation'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
     steps:
       - uses: webfactory/ssh-agent@v0.9.0
         with:
@@ -17,48 +21,33 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: bingordo/compiler
-          ref: 8fbb322c433c4adb4eebbba49c56bca26229c60b
-          fetch-depth: 0
+          ref: f406c8ebd2e310f1153005c95a8061284c48f51d
           path: compiler
           ssh-key: ${{ secrets.CI_KEY }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - name: Verify native three-way integration of exact candidates
+      - name: Verify exact integrated candidate and native crash diagnostics
         working-directory: compiler
         run: |
           set -euxo pipefail
-          base=8fbb322c433c4adb4eebbba49c56bca26229c60b
-          feature=9ff9b6723e5db52c69d4752c35379924c84135fc
-          test "$(git rev-parse HEAD)" = "$base"
-          git fetch git@github.com:bingordo/compiler.git "$feature"
-          test "$(git merge-base "$base" "$feature")" = 16e0fe1b991e60209e1b30fb8328398f655c1ef6
-          git config user.email ci@example.invalid
-          git config user.name "CI integration"
-          out="$(mktemp -d)"
-          bash tools/merge-helper.sh "$base" "$feature" "$out"
-          cat "$out/result.txt" "$out/stat.txt"
-          git apply --index "$out/merged.patch"
-          test "$(git write-tree)" = "$(sed -n 's/^tree=//p' "$out/result.txt")"
-          git diff --cached --check
-      - name: Combined affected regressions
-        working-directory: compiler
-        run: |
-          set -euxo pipefail
-          gcc --version
-          as --version
+          test "$(git rev-parse HEAD)" = f406c8ebd2e310f1153005c95a8061284c48f51d
           cargo test -p compiler-backend --test host_stack
-          cargo test -p compiler-backend-x86 --test att_debug_sections --test att_note_property --test att_tls_gd
-      - name: Core checks on combined tree
+          cargo clippy -p compiler-backend --test host_stack -- -D warnings
+      - name: Reproduce startup timing on current main integration
+        if: matrix.runner == 'ubuntu-24.04'
         working-directory: compiler
         run: |
           set -euxo pipefail
-          python3 tools/ir_compat_report.py --check
-          python3 tools/regen_x86_forms.py --check
-          python3 tools/check_bt4_backend_boundary.py
+          cargo build -p compiler --bin compiler
+          python3 tools/riscv_control_flow_oracle.py --output /tmp/r26
           python3 - <<'PY'
-          from pathlib import Path
-          Path("Cargo.toml").write_text('[workspace]\nresolver = "2"\nmembers = ["crates/ir", "crates/opt", "crates/backend", "crates/backend-x86"]\n')
+          import subprocess, time, statistics, pathlib
+          p=pathlib.Path("/tmp/r26")
+          for args in [["--help"],[str(p/"flow0_driver.c"),"--target","riscv64","--riscv-isa","rv64i","--emit","obj","-o",str(p/"timed.o")]]:
+              samples=[]
+              for i in range(21):
+                  t=time.perf_counter()
+                  subprocess.run(["target/debug/compiler",*args],check=True,stdout=subprocess.DEVNULL)
+                  if i: samples.append((time.perf_counter()-t)*1000)
+              print(args, "median_ms",statistics.median(samples),"p95_ms",sorted(samples)[18],flush=True)
           PY
-          cargo fetch
-          time cargo test --workspace --offline
-          time cargo clippy --workspace --all-targets --offline -- -D warnings
