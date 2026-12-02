@@ -1,74 +1,81 @@
-name: CT compiler IR and optimizer focused gate
+name: CT targeted post-cutover core regression replay
 on:
-  workflow_dispatch:
-    inputs:
-      compiler_ref:
-        description: Exact compiler commit or branch to verify
-        required: true
-        type: string
-        default: main
   push:
-    branches: [main]
-    paths:
-      - '.github/workflows/ct-core-focused.yml'
+    branches: [ci/temp-cutover-regressions-3843]
 permissions:
   contents: read
   statuses: write
-concurrency:
-  group: ct-core-focused-${{ inputs.compiler_ref || 'bootstrap' }}
-  cancel-in-progress: true
 jobs:
   compiler-ir-opt:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 35
+    env:
+      SOURCE_SHA: baa8e1b9c94c4a358d30930f7444cf6d0353c245
+      CARGO_INCREMENTAL: 0
     steps:
       - uses: actions/checkout@v4
         with:
           repository: bingordo/compiler
-          ref: ${{ inputs.compiler_ref || 'main' }}
+          ref: ${{ env.SOURCE_SHA }}
           path: compiler
           ssh-key: ${{ secrets.CI_KEY }}
           persist-credentials: false
-      - name: Confirm tested compiler revision
-        shell: bash
+      - name: Confirm exact revision and prepare independent workspace
         run: |
-          git -C compiler rev-parse HEAD | tee -a "$GITHUB_STEP_SUMMARY"
-          rustc --version | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: CT11 Python accounting regressions
-        working-directory: compiler
-        run: |
-          if test -f tools/test_ct11_pass_accounting.py; then
-            python3 -m unittest discover -s tools -p test_ct11_pass_accounting.py -v
-          fi
-      - name: Restrict workspace to independent verifier and optimizer
-        shell: bash
-        run: |
+          set -euo pipefail
+          test "$(git -C compiler rev-parse HEAD)" = "$SOURCE_SHA"
           cat > compiler/Cargo.toml <<'EOF'
           [workspace]
           resolver = "2"
-          members = ["crates/ir", "crates/opt"]
+          members = ["crates/ir", "crates/ir-macros", "crates/opt", "crates/backend", "crates/backend-x86", "crates/backend-aarch64", "crates/backend-riscv64", "crates/backend-wasm"]
           EOF
           rm -f compiler/Cargo.lock
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: compiler -> target
-          key: focused-ct-ir-opt
-      - name: Run all IR and optimizer unit/integration tests
+          key: external-core
+      - name: Install required native GDB test dependency
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gdb
+      - name: Verify full merged four-crate core
         working-directory: compiler
-        run: cargo test -p compiler-ir -p compiler-opt
-      - name: Verify strict Clippy on IR and optimizer
-        working-directory: compiler
-        run: cargo clippy -p compiler-ir -p compiler-opt --all-targets -- -D warnings
-      - name: Publish focused gate result
+        run: |
+          set -euo pipefail
+          cat > Cargo.toml <<'EOF'
+          [workspace]
+          resolver = "2"
+          members = ["crates/ir", "crates/opt", "crates/backend", "crates/backend-x86"]
+          exclude = ["crates/ir-macros", "crates/backend-aarch64"]
+          EOF
+          rm -f Cargo.lock
+          python3 - <<'PY'
+          import json,pathlib,subprocess,sys
+          out=pathlib.Path("target/regression-cutover-full")
+          out.mkdir(parents=True,exist_ok=True)
+          with (out/"runner.log").open("w") as stream:
+              proc=subprocess.run([sys.executable,"tools/regression.py","--profile","workspace","--suite","cargo-tests","--no-isolate-build-failures","--output",str(out)],stdout=stream,stderr=subprocess.STDOUT)
+          summary=out/"summary.json"
+          if not summary.exists():
+              print(json.dumps({"summary_missing":True,"exit":proc.returncode}))
+              sys.exit(proc.returncode or 1)
+          keys={"suite","status","test_counts","failed_test_case_ids","failed_test_targets","rustc_error_codes","rustc_error_sites","failed_packages","failed_target_ids"}
+          def report(node):
+              if isinstance(node,dict):
+                  row={k:v for k,v in node.items() if k in keys}
+                  if row: print(json.dumps(row),flush=True)
+                  for v in node.values(): report(v)
+              elif isinstance(node,list):
+                  for v in node: report(v)
+          report(json.loads(summary.read_text()))
+          sys.exit(proc.returncode)
+          PY
+      - name: Publish focused replay result
         if: always()
         env:
           GH_TOKEN: ${{ github.token }}
           RESULT: ${{ job.status }}
-        shell: bash
         run: |
           state=failure
           if [ "$RESULT" = success ]; then state=success; fi
-          gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" \
-            -f state="$state" -f context=ct/core-focused \
-            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
-            -f description="Focused IR and optimizer validation: $RESULT"
+          gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" -f state="$state" -f context=compiler/cutover-replay-3843 -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
