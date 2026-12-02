@@ -41,71 +41,60 @@ jobs:
           python3 tools/riscv_control_flow_oracle.py --output /tmp/r26
           printf 'int f(void) { return 42; }\n' > /tmp/profile-4202/min.c
           cp /tmp/r26/flow0_driver.c /tmp/profile-4202/r26.c
-      - name: Measure invocation latency and CPU time
+      - name: Isolate crash symbol initialization and collect profiles
         working-directory: compiler
-        run: |
-          set -euo pipefail
-          python3 - <<'PY' | tee /tmp/profile-4202/timing.txt
-          import subprocess, time, statistics, math, pathlib, resource
-          p = pathlib.Path("/tmp/profile-4202")
-          for mode in ("debug", "release"):
-              exe = f"target/{mode}/compiler"
-              for name, args in [
-                  ("help", ["--help"]),
-                  ("rv64-min", [str(p/"min.c"), "--target", "riscv64", "--riscv-isa", "rv64i", "--emit", "obj", "-o", str(p/"out.o")]),
-                  ("rv64-r26", [str(p/"r26.c"), "--target", "riscv64", "--riscv-isa", "rv64i", "--emit", "obj", "-o", str(p/"out.o")]),
-                  ("x86-min", [str(p/"min.c"), "--target", "x86_64", "--emit", "obj", "-o", str(p/"out.o")]),
-                  ("x86-r26", [str(p/"r26.c"), "--target", "x86_64", "--emit", "obj", "-o", str(p/"out.o")]),
-              ]:
-                  wall, cpu = [], []
-                  for i in range(8):
-                      start = time.perf_counter()
-                      before = resource.getrusage(resource.RUSAGE_CHILDREN)
-                      result = subprocess.run([exe, *args], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-                      after = resource.getrusage(resource.RUSAGE_CHILDREN)
-                      if result.returncode:
-                          print(mode, name, "FAILED", result.returncode, result.stderr.decode(errors="replace")[:1000], flush=True)
-                          break
-                      if i:
-                          wall.append((time.perf_counter()-start)*1000)
-                          cpu.append((after.ru_utime-before.ru_utime+after.ru_stime-before.ru_stime)*1000)
-                  if len(wall)==7:
-                      print(mode, name, "median_wall_ms", round(statistics.median(wall), 3), "p95_wall_ms", round(sorted(wall)[math.ceil(.95*len(wall))-1],3), "median_cpu_ms", round(statistics.median(cpu),3), "samples", wall, flush=True)
-          PY
-      - name: CPU and syscall profiles
-        working-directory: compiler
-        shell: bash
         run: |
           set -euo pipefail
           p=/tmp/profile-4202
-          perf_bin=$(find /usr/lib/linux-tools* -type f -name perf 2>/dev/null | sort -V | tail -1 || true)
-          if [ -z "$perf_bin" ]; then perf_bin=$(command -v perf || true); fi
+          python3 - <<'PY' | tee "$p/ab.txt"
+          import subprocess, statistics, time, pathlib, resource
+          p=pathlib.Path("/tmp/profile-4202")
+          for mode in ("debug","release"):
+              exe=f"target/{mode}/compiler"
+              print(mode, "binary_bytes", pathlib.Path(exe).stat().st_size, flush=True)
+              for name,args in [("help",["--help"]),("rv64",[str(p/"r26.c"),"--target","riscv64","--riscv-isa","rv64i","--emit","obj"])]:
+                  for flag in ([],["--no-crash-handler"]):
+                      samples=[]
+                      for i in range(8):
+                          cmd=[exe,*flag,*args]
+                          if name=="rv64": cmd+=["-o",str(p/("off.o" if flag else "on.o"))]
+                          t=time.perf_counter()
+                          subprocess.run(cmd,check=True,stdout=subprocess.DEVNULL)
+                          if i: samples.append((time.perf_counter()-t)*1000)
+                      print(mode,name,flag or "default","median_ms",statistics.median(samples),"max_ms",max(samples),flush=True)
+                  if name=="rv64": assert (p/"off.o").read_bytes()==(p/"on.o").read_bytes()
+          PY
           for mode in debug release; do
             exe=target/$mode/compiler
-            args=("$p/r26.c" --target riscv64 --riscv-isa rv64i --emit obj -o "$p/profile.o")
-            /usr/bin/time -v -o "$p/$mode.time" "$exe" "${args[@]}"
-            strace -f -c -o "$p/$mode.strace-summary" "$exe" "${args[@]}" || true
-            strace -f -e trace=execve,execveat -o "$p/$mode.exec" "$exe" "${args[@]}" || true
-            cat "$p/$mode.time" "$p/$mode.strace-summary" "$p/$mode.exec"
+            for flag in default off; do
+              extra=()
+              if [ "$flag" = off ]; then extra=(--no-crash-handler); fi
+              /usr/bin/time -v -o "$p/$mode-$flag.time" "$exe" "${extra[@]}" --help >/dev/null
+              strace -yy -s 0 -e trace=openat,read,munmap -o "$p/$mode-$flag.strace" "$exe" "${extra[@]}" --help >/dev/null
+              cat "$p/$mode-$flag.time"
+              grep '/proc/self/exe\|/target/.*compiler' "$p/$mode-$flag.strace" | head -20 || true
+            done
+            # Callgrind first; no root or perf's problematic DWARF symbolizer.
+            timeout 180s valgrind --tool=callgrind --callgrind-out-file="$p/$mode.callgrind" "$exe" --help > /dev/null 2> "$p/$mode.callgrind.log" || true
+            cat "$p/$mode.callgrind.log"
+            if [ -s "$p/$mode.callgrind" ]; then
+              timeout 60s callgrind_annotate --auto=no --inclusive=no --threshold=90 "$p/$mode.callgrind" > "$p/$mode.callgrind-flat.txt" || true
+              timeout 60s callgrind_annotate --auto=no --inclusive=yes --tree=both --threshold=90 "$p/$mode.callgrind" > "$p/$mode.callgrind-tree.txt" || true
+              head -80 "$p/$mode.callgrind-flat.txt"
+              head -100 "$p/$mode.callgrind-tree.txt"
+            fi
+            perf_bin=$(find /usr/lib/linux-tools* -type f -name perf 2>/dev/null | sort -V | tail -1 || true)
             if [ -n "$perf_bin" ]; then
-              sudo "$perf_bin" stat -e task-clock,cycles,instructions,context-switches,page-faults -o "$p/$mode.perf-stat" -- "$exe" "${args[@]}" || true
-              if sudo "$perf_bin" record -e cpu-clock -F 499 --call-graph dwarf -o "$p/$mode.perf.data" -- "$exe" "${args[@]}" > "$p/$mode.perf-record.log" 2>&1; then
-                sudo "$perf_bin" report --stdio -i "$p/$mode.perf.data" --no-children --percent-limit 0.5 > "$p/$mode.perf-flat.txt"
-                sudo "$perf_bin" report --stdio -i "$p/$mode.perf.data" --children --percent-limit 1 > "$p/$mode.perf-tree.txt"
+              if sudo timeout 30s "$perf_bin" record -e cpu-clock -F 199 -o "$p/$mode.perf.data" -- "$exe" --help >/dev/null 2>"$p/$mode.perf.log"; then
+                sudo chown "$(id -u):$(id -g)" "$p/$mode.perf.data"
+                timeout 45s "$perf_bin" report --stdio --sort dso,symbol --no-children --percent-limit 0.5 -i "$p/$mode.perf.data" > "$p/$mode.perf-flat.txt" 2>>"$p/$mode.perf.log" || true
                 head -80 "$p/$mode.perf-flat.txt"
-              else
-                cat "$p/$mode.perf-record.log"
               fi
             fi
-            # Deterministic instruction attribution, including short release runs
-            # and hosts where perf_event_open is unavailable.
-            valgrind --tool=callgrind --collect-jumps=no --callgrind-out-file="$p/$mode.callgrind" "$exe" "${args[@]}" 2> "$p/$mode.callgrind.log"
-            callgrind_annotate --auto=no --inclusive=no --threshold=98 "$p/$mode.callgrind" > "$p/$mode.callgrind-flat.txt"
-            callgrind_annotate --auto=no --inclusive=yes --tree=both --threshold=95 "$p/$mode.callgrind" > "$p/$mode.callgrind-tree.txt"
-            cat "$p/$mode.callgrind.log"
-            head -100 "$p/$mode.callgrind-flat.txt"
-            head -100 "$p/$mode.callgrind-tree.txt"
           done
+      - name: Ensure profiling artifacts are readable
+        if: always()
+        run: sudo chown -R "$(id -u):$(id -g)" /tmp/profile-4202
       - uses: actions/upload-artifact@v4
         if: always()
         with:
