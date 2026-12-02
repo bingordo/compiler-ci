@@ -1,0 +1,114 @@
+name: Compiler latency profile 4202
+on:
+  pull_request:
+    paths: ['.github/workflows/profile-4202.yml']
+permissions:
+  contents: read
+jobs:
+  profile:
+    if: github.head_ref == 'ci/profile-4202'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.CI_KEY }}
+      - run: ssh-keyscan github.com >> ~/.ssh/known_hosts
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: c7f8a2f5e04a9859b41fb7779f17dec1bf95a855
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install profiling tools
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends valgrind strace time gcc-riscv64-linux-gnu binutils-riscv64-linux-gnu
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends linux-tools-generic || true
+      - name: Build identical source with debug and release profiles
+        working-directory: compiler
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG: '2'
+        run: |
+          set -euxo pipefail
+          test "$(git rev-parse HEAD)" = c7f8a2f5e04a9859b41fb7779f17dec1bf95a855
+          mkdir -p /tmp/profile-4202
+          { git rev-parse HEAD; uname -a; lscpu; rustc -Vv; cargo -V; } > /tmp/profile-4202/environment.txt
+          cargo build -p compiler --bin compiler
+          cargo build --release -p compiler --bin compiler
+          python3 tools/riscv_control_flow_oracle.py --output /tmp/r26
+          printf 'int f(void) { return 42; }\n' > /tmp/profile-4202/min.c
+          cp /tmp/r26/flow0_driver.c /tmp/profile-4202/r26.c
+      - name: Measure invocation latency and CPU time
+        working-directory: compiler
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' | tee /tmp/profile-4202/timing.txt
+          import subprocess, time, statistics, math, pathlib, resource
+          p = pathlib.Path("/tmp/profile-4202")
+          for mode in ("debug", "release"):
+              exe = f"target/{mode}/compiler"
+              for name, args in [
+                  ("help", ["--help"]),
+                  ("rv64-min", [str(p/"min.c"), "--target", "riscv64", "--riscv-isa", "rv64i", "--emit", "obj", "-o", str(p/"out.o")]),
+                  ("rv64-r26", [str(p/"r26.c"), "--target", "riscv64", "--riscv-isa", "rv64i", "--emit", "obj", "-o", str(p/"out.o")]),
+                  ("x86-min", [str(p/"min.c"), "--target", "x86_64", "--emit", "obj", "-o", str(p/"out.o")]),
+                  ("x86-r26", [str(p/"r26.c"), "--target", "x86_64", "--emit", "obj", "-o", str(p/"out.o")]),
+              ]:
+                  wall, cpu = [], []
+                  for i in range(8):
+                      start = time.perf_counter()
+                      before = resource.getrusage(resource.RUSAGE_CHILDREN)
+                      result = subprocess.run([exe, *args], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                      after = resource.getrusage(resource.RUSAGE_CHILDREN)
+                      if result.returncode:
+                          print(mode, name, "FAILED", result.returncode, result.stderr.decode(errors="replace")[:1000], flush=True)
+                          break
+                      if i:
+                          wall.append((time.perf_counter()-start)*1000)
+                          cpu.append((after.ru_utime-before.ru_utime+after.ru_stime-before.ru_stime)*1000)
+                  if len(wall)==7:
+                      print(mode, name, "median_wall_ms", round(statistics.median(wall), 3), "p95_wall_ms", round(sorted(wall)[math.ceil(.95*len(wall))-1],3), "median_cpu_ms", round(statistics.median(cpu),3), "samples", wall, flush=True)
+          PY
+      - name: CPU and syscall profiles
+        working-directory: compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          p=/tmp/profile-4202
+          perf_bin=$(find /usr/lib/linux-tools* -type f -name perf 2>/dev/null | sort -V | tail -1 || true)
+          if [ -z "$perf_bin" ]; then perf_bin=$(command -v perf || true); fi
+          for mode in debug release; do
+            exe=target/$mode/compiler
+            args=("$p/r26.c" --target riscv64 --riscv-isa rv64i --emit obj -o "$p/profile.o")
+            /usr/bin/time -v -o "$p/$mode.time" "$exe" "${args[@]}"
+            strace -f -c -o "$p/$mode.strace-summary" "$exe" "${args[@]}" || true
+            strace -f -e trace=execve,execveat -o "$p/$mode.exec" "$exe" "${args[@]}" || true
+            cat "$p/$mode.time" "$p/$mode.strace-summary" "$p/$mode.exec"
+            if [ -n "$perf_bin" ]; then
+              sudo "$perf_bin" stat -e task-clock,cycles,instructions,context-switches,page-faults -o "$p/$mode.perf-stat" -- "$exe" "${args[@]}" || true
+              if sudo "$perf_bin" record -e cpu-clock -F 499 --call-graph dwarf -o "$p/$mode.perf.data" -- "$exe" "${args[@]}" > "$p/$mode.perf-record.log" 2>&1; then
+                sudo "$perf_bin" report --stdio -i "$p/$mode.perf.data" --no-children --percent-limit 0.5 > "$p/$mode.perf-flat.txt"
+                sudo "$perf_bin" report --stdio -i "$p/$mode.perf.data" --children --percent-limit 1 > "$p/$mode.perf-tree.txt"
+                head -80 "$p/$mode.perf-flat.txt"
+              else
+                cat "$p/$mode.perf-record.log"
+              fi
+            fi
+            # Deterministic instruction attribution, including short release runs
+            # and hosts where perf_event_open is unavailable.
+            valgrind --tool=callgrind --collect-jumps=no --callgrind-out-file="$p/$mode.callgrind" "$exe" "${args[@]}" 2> "$p/$mode.callgrind.log"
+            callgrind_annotate --auto=no --inclusive=no --threshold=98 "$p/$mode.callgrind" > "$p/$mode.callgrind-flat.txt"
+            callgrind_annotate --auto=no --inclusive=yes --tree=both --threshold=95 "$p/$mode.callgrind" > "$p/$mode.callgrind-tree.txt"
+            cat "$p/$mode.callgrind.log"
+            head -100 "$p/$mode.callgrind-flat.txt"
+            head -100 "$p/$mode.callgrind-tree.txt"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: compiler-profile-4202
+          path: /tmp/profile-4202
+          retention-days: 14
