@@ -1,0 +1,103 @@
+name: Compiler latency profile 4202
+on:
+  pull_request:
+    paths: ['.github/workflows/profile-4202.yml']
+permissions:
+  contents: read
+jobs:
+  profile:
+    if: github.head_ref == 'ci/profile-4202'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.CI_KEY }}
+      - run: ssh-keyscan github.com >> ~/.ssh/known_hosts
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: c7f8a2f5e04a9859b41fb7779f17dec1bf95a855
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install profiling tools
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends valgrind strace time gcc-riscv64-linux-gnu binutils-riscv64-linux-gnu
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends linux-tools-generic || true
+      - name: Build identical source with debug and release profiles
+        working-directory: compiler
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG: '2'
+        run: |
+          set -euxo pipefail
+          test "$(git rev-parse HEAD)" = c7f8a2f5e04a9859b41fb7779f17dec1bf95a855
+          mkdir -p /tmp/profile-4202
+          { git rev-parse HEAD; uname -a; lscpu; rustc -Vv; cargo -V; } > /tmp/profile-4202/environment.txt
+          cargo build -p compiler --bin compiler
+          cargo build --release -p compiler --bin compiler
+          python3 tools/riscv_control_flow_oracle.py --output /tmp/r26
+          printf 'int f(void) { return 42; }\n' > /tmp/profile-4202/min.c
+          cp /tmp/r26/flow0_driver.c /tmp/profile-4202/r26.c
+      - name: Isolate crash symbol initialization and collect profiles
+        working-directory: compiler
+        run: |
+          set -euo pipefail
+          p=/tmp/profile-4202
+          python3 - <<'PY' | tee "$p/ab.txt"
+          import subprocess, statistics, time, pathlib, resource
+          p=pathlib.Path("/tmp/profile-4202")
+          for mode in ("debug","release"):
+              exe=f"target/{mode}/compiler"
+              print(mode, "binary_bytes", pathlib.Path(exe).stat().st_size, flush=True)
+              for name,args in [("help",["--help"]),("rv64",[str(p/"r26.c"),"--target","riscv64","--riscv-isa","rv64i","--emit","obj"])]:
+                  for flag in ([],["--no-crash-handler"]):
+                      samples=[]
+                      for i in range(8):
+                          cmd=[exe,*flag,*args]
+                          if name=="rv64": cmd+=["-o",str(p/("off.o" if flag else "on.o"))]
+                          t=time.perf_counter()
+                          subprocess.run(cmd,check=True,stdout=subprocess.DEVNULL)
+                          if i: samples.append((time.perf_counter()-t)*1000)
+                      print(mode,name,flag or "default","median_ms",statistics.median(samples),"max_ms",max(samples),flush=True)
+                  if name=="rv64": assert (p/"off.o").read_bytes()==(p/"on.o").read_bytes()
+          PY
+          for mode in debug release; do
+            exe=target/$mode/compiler
+            for flag in default off; do
+              extra=()
+              if [ "$flag" = off ]; then extra=(--no-crash-handler); fi
+              /usr/bin/time -v -o "$p/$mode-$flag.time" "$exe" "${extra[@]}" --help >/dev/null
+              strace -yy -s 0 -e trace=openat,read,munmap -o "$p/$mode-$flag.strace" "$exe" "${extra[@]}" --help >/dev/null
+              cat "$p/$mode-$flag.time"
+              grep '/proc/self/exe\|/target/.*compiler' "$p/$mode-$flag.strace" | head -20 || true
+            done
+            # Callgrind first; no root or perf's problematic DWARF symbolizer.
+            timeout 180s valgrind --tool=callgrind --callgrind-out-file="$p/$mode.callgrind" "$exe" --help > /dev/null 2> "$p/$mode.callgrind.log" || true
+            cat "$p/$mode.callgrind.log"
+            if [ -s "$p/$mode.callgrind" ]; then
+              timeout 60s callgrind_annotate --auto=no --inclusive=no --threshold=90 "$p/$mode.callgrind" > "$p/$mode.callgrind-flat.txt" || true
+              timeout 60s callgrind_annotate --auto=no --inclusive=yes --tree=both --threshold=90 "$p/$mode.callgrind" > "$p/$mode.callgrind-tree.txt" || true
+              head -80 "$p/$mode.callgrind-flat.txt"
+              head -100 "$p/$mode.callgrind-tree.txt"
+            fi
+            perf_bin=$(find /usr/lib/linux-tools* -type f -name perf 2>/dev/null | sort -V | tail -1 || true)
+            if [ -n "$perf_bin" ]; then
+              if sudo timeout 30s "$perf_bin" record -e cpu-clock -F 199 -o "$p/$mode.perf.data" -- "$exe" --help >/dev/null 2>"$p/$mode.perf.log"; then
+                sudo chown "$(id -u):$(id -g)" "$p/$mode.perf.data"
+                timeout 45s "$perf_bin" report --stdio --sort dso,symbol --no-children --percent-limit 0.5 -i "$p/$mode.perf.data" > "$p/$mode.perf-flat.txt" 2>>"$p/$mode.perf.log" || true
+                head -80 "$p/$mode.perf-flat.txt"
+              fi
+            fi
+          done
+      - name: Ensure profiling artifacts are readable
+        if: always()
+        run: sudo chown -R "$(id -u):$(id -g)" /tmp/profile-4202
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: compiler-profile-4202
+          path: /tmp/profile-4202
+          retention-days: 14
