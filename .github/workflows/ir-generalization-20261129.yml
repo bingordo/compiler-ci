@@ -1,0 +1,59 @@
+# One-off exact-source validation for the IR generalization branch.
+name: IR generalization exact-source gate
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/ir-generalization-20261129.yml']
+permissions:
+  contents: read
+concurrency:
+  group: ir-generalization-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  core:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      COMPILER_SHA: 22d553c12dd54ee5e5ebb1a1df3e32c98d823391
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: ${{ env.COMPILER_SHA }}
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - name: Verify exact source and isolate affected workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C compiler rev-parse HEAD)" = "$COMPILER_SHA"
+          echo "Verified compiler candidate: $COMPILER_SHA" >> "$GITHUB_STEP_SUMMARY"
+          cat > compiler/Cargo.toml <<'EOF'
+          [workspace]
+          resolver = "2"
+          members = ["crates/ir", "crates/opt", "crates/backend", "crates/backend-x86", "crates/backend-aarch64", "crates/backend-wasm"]
+          EOF
+          rm -f compiler/Cargo.lock
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: compiler -> target
+          key: ir-generalization-core
+      - name: Compile all affected targets
+        working-directory: compiler
+        run: cargo check -p compiler-ir -p compiler-opt -p compiler-backend -p compiler-backend-x86 -p compiler-backend-aarch64 -p compiler-backend-wasm --all-targets
+      - name: IR and optimizer regression tests
+        working-directory: compiler
+        run: |
+          cargo test -p compiler-ir --no-fail-fast
+          cargo test -p compiler-opt --no-fail-fast
+      - name: Backend regression tests
+        working-directory: compiler
+        run: |
+          cargo test -p compiler-backend-x86 --no-fail-fast
+          cargo test -p compiler-backend-aarch64 --no-fail-fast
+          cargo test -p compiler-backend-wasm --no-fail-fast
+      - name: Strict scoped Clippy
+        working-directory: compiler
+        run: cargo clippy -p compiler-ir -p compiler-opt -p compiler-backend -p compiler-backend-x86 -p compiler-backend-aarch64 -p compiler-backend-wasm --all-targets --no-deps -- -D warnings
