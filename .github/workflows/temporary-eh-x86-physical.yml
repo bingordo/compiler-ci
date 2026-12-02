@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
-      SOURCE_SHA: 3384860dd5b9592356799f499a923cc9e63fc0d4
+      SOURCE_SHA: 2af88a3c387befca196d5a366b151fadf97aa4da
       CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@v4
@@ -19,43 +19,26 @@ jobs:
           ref: ${{ env.SOURCE_SHA }}
           path: compiler
           ssh-key: ${{ secrets.CI_KEY }}
-          persist-credentials: true
-          fetch-depth: 0
-      - name: Reconcile exact integration candidate
-        working-directory: compiler
+          persist-credentials: false
+      - name: Verify exact revision and isolate backend workspace
         run: |
           set -euo pipefail
-          git fetch origin main
-          git checkout --detach e6644655f21c9fdd51de6e55bcfa7a9efac576df
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git diff --binary 3b6d477e415a3e3dd3fab41ae005db535df8661a "$SOURCE_SHA" > "$RUNNER_TEMP/eh-original.patch"
-          if ! git apply --index --3way "$RUNNER_TEMP/eh-original.patch"; then
-            git status --short
-            git diff --cc
-            exit 1
-          fi
-          git add crates
-          test -z "$(git ls-files -u)"
-          git diff --cached --check
-          git diff --cached --binary > "$RUNNER_TEMP/eh-resolved.patch"
-          git write-tree
-          echo EH_PATCH_BEGIN
-          cat "$RUNNER_TEMP/eh-resolved.patch"
-          echo EH_PATCH_END
-      - uses: actions/upload-artifact@v4
-        with:
-          name: eh-resolved
-          path: ${{ runner.temp }}/eh-resolved.patch
-      - name: Focused EH validation
-        working-directory: compiler
-        run: |
-          cat > Cargo.toml <<'EOF'
+          test "$(git -C compiler rev-parse HEAD)" = "$SOURCE_SHA"
+          cat > compiler/Cargo.toml <<'EOF'
           [workspace]
           resolver = "2"
           members = ["crates/ir-macros", "crates/ir", "crates/backend", "crates/backend-x86"]
           EOF
-          rm -f Cargo.lock
+          rm -f compiler/Cargo.lock
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: compiler -> target
+          key: temporary-eh-shared-cfi
+          cache-on-failure: true
+      - name: Existing native backend regressions and actual physical x86 EH
+        working-directory: compiler
+        run: |
+          set -euo pipefail
           cargo test -p compiler-ir --test exception_cfg
           cargo test -p compiler-backend -p compiler-backend-x86 --lib
           cargo test -p compiler-backend-x86 --test exception_physical_runtime -- --nocapture
