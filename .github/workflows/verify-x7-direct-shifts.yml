@@ -1,0 +1,60 @@
+name: X7 automatic DAG production admission validation
+on:
+  pull_request:
+    paths: ['.github/workflows/verify-x7-direct-shifts.yml']
+permissions:
+  contents: read
+jobs:
+  focused:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - compiler: 93f3c9cafc18230aeaeff1d7f5584735f2d30d71
+            scope: ip14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: ${{ matrix.compiler }}
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - name: Verify candidate
+        run: test "$(git rev-parse HEAD)" = ${{ matrix.compiler }}
+      - name: Restrict workspace to core crates
+        run: |
+          cat > Cargo.toml <<'EOF'
+          [workspace]
+          resolver = "2"
+          members = ["crates/ir", "crates/opt", "crates/backend", "crates/backend-x86"]
+          exclude = ["crates/ir-macros", "crates/backend-aarch64"]
+          EOF
+          rm -f Cargo.lock
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: external-pr-core
+      - name: Verify MOV and immediate generator consistency
+        run: |
+          python3 tools/regen_x86_forms.py --check
+          python3 -m unittest discover -s tools -p test_regen_x86_forms.py -v
+          cargo test -p compiler-backend-x86 --lib generated_move_forms_match_gnu_as -- --nocapture
+          cargo test -p compiler-backend-x86 --lib generated_immediate_flags_match_gnu_as -- --nocapture
+      - name: Verify original source condition forms and focused test
+        run: |
+          git clone --filter=blob:none --sparse https://github.com/intel/SDM.git /tmp/intel-sdm
+          git -C /tmp/intel-sdm sparse-checkout set data/instruction
+          git -C /tmp/intel-sdm fetch --depth 1 origin 35eface1b7ee003a1cda95005ec5fd83de658a64
+          git -C /tmp/intel-sdm checkout 35eface1b7ee003a1cda95005ec5fd83de658a64
+          python3 tools/regen_x86_condition_forms.py --xml-dir /tmp/intel-sdm/data/instruction --check
+          cargo test -p compiler-backend-x86 --lib generated_condition_forms_match_gnu_as -- --nocapture
+      - name: Control and stack differential
+        run: cargo test -p compiler-backend-x86 --lib generated_control_stack_forms_match_gnu_as -- --nocapture
+      - name: Validate automatically discovered source DAGs, physical A/B, and CPU cost gates
+        if: matrix.scope == 'ip14'
+        run: cargo test -p compiler-backend-x86 --lib --features x7-ip14-auto-dag-probe -- --nocapture
+      - name: Backend regression
+        run: |
+          cargo test -p compiler-backend-x86 --lib
+          cargo check -p compiler-backend-x86 --no-default-features
