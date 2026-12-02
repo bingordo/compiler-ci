@@ -21,21 +21,57 @@ jobs:
           ssh-key: ${{ secrets.CI_KEY }}
           persist-credentials: true
           fetch-depth: 0
-      - name: Native three-way integration report
+      - name: Reconcile exact integration candidate
         working-directory: compiler
         run: |
+          set -euo pipefail
           git fetch origin main
-          git checkout --detach cd329a06cadf5aba12acb350c2a53d2eb2fdf735
+          git checkout --detach 3b6d477e415a3e3dd3fab41ae005db535df8661a
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          rc=0
-          bash tools/merge-helper.sh cd329a06cadf5aba12acb350c2a53d2eb2fdf735 2173ec11f5979680ec5ca6b7dd06399025cfd190 "$RUNNER_TEMP/eh-merge" || rc=$?
-          for f in unmerged.txt conflicts.diff status.txt merge.log; do
-            if test -f "$RUNNER_TEMP/eh-merge/$f"; then cat "$RUNNER_TEMP/eh-merge/$f"; fi
-          done
-          exit "$rc"
+          git merge --no-commit --no-ff "$SOURCE_SHA" || test -n "$(git ls-files -u)"
+          python3 - <<'PY'
+          import pathlib,re
+          root=pathlib.Path("crates")
+          def resolve(p,fn,n):
+              s=p.read_text()
+              s,k=re.subn(r"^<<<<<<< .*\n(.*?)^=======\n(.*?)^>>>>>>> .*\n",lambda m:fn(m[1],m[2]),s,flags=re.M|re.S)
+              assert k==n,(p,k,n)
+              p.write_text(s)
+          x=root/"backend-x86/src"
+          resolve(x/"legalize.rs",lambda a,b:a.replace("End::Jump(_) =>","End::Jump(_) | End::Resume{..} | End::Invoke{..} =>"),1)
+          resolve(x/"machine_text_v1.rs",lambda a,b:b.splitlines(True)[0]+a,1)
+          resolve(x/"machine.rs",lambda a,b:b.splitlines(True)[0]+a,1)
+          resolve(x/"regalloc.rs",lambda a,b:a+b,1)
+          def lib(a,b):
+              if "fp_phi_temp_words" in a:
+                  return b.replace("needs_fp_phi_temp |= fp_schedule(edge,implicit)?.needs_temporary();","fp_phi_temp_words=fp_phi_temp_words.max(fp_schedule(edge,implicit)?.temporary_words());")
+              if "End::Sse2Table" in a and "End::Invoke" in b and "emit_edge" in b:
+                  return a+"            }\n"+b
+              if '"table"' in a:
+                  return b.replace('                End::Table{..} => "table",\n',a)
+              raise ValueError(a)
+          resolve(x/"lib.rs",lib,3)
+          def binary(a,b):
+              assert "external_eh_frame" in a
+              prefix=a[:a.index("    encode_object_with_exceptions(program,internal")]
+              return prefix+b.replace("extras,Some(&exceptions)","extras,external_eh_frame,Some(&exceptions)").replace("emit_unwind,extras,None)","emit_unwind,extras,external_eh_frame,None)").replace("if extras.comdat.is_some()", "if external_eh_frame.is_some() || extras.comdat.is_some()")
+          resolve(x/"binary.rs",binary,1)
+          resolve(root/"backend/src/native_integer.rs",lambda a,b:a.replace("switch_policy, map,","switch_policy, false, map,"),1)
+          
+          PY
+          git add crates
+          test -z "$(git ls-files -u)"
+          git diff --cached --check
+          git diff --cached --binary > "$RUNNER_TEMP/eh-resolved.patch"
+          git write-tree
       - uses: actions/upload-artifact@v4
-        if: always()
         with:
-          name: eh-merge-report
-          path: ${{ runner.temp }}/eh-merge
+          name: eh-resolved
+          path: ${{ runner.temp }}/eh-resolved.patch
+      - name: Focused EH validation
+        working-directory: compiler
+        run: |
+          cargo test -p compiler-ir --test exception_cfg
+          cargo test -p compiler-backend -p compiler-backend-x86 --lib
+          cargo test -p compiler-backend-x86 --test exception_physical_runtime -- --nocapture
