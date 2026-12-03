@@ -1,0 +1,165 @@
+name: Compiler candidate regression
+on:
+  pull_request:
+    branches: [main]
+    paths: ['requests/regression/**']
+permissions:
+  contents: read
+jobs:
+  full-integration:
+    if: github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'gate/')
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 240
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+    defaults:
+      run:
+        working-directory: compiler
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: request
+          persist-credentials: false
+      - name: Resolve immutable candidate
+        id: candidate
+        working-directory: request
+        env:
+          BRANCH: ${{ github.head_ref }}
+        run: |
+          set -euo pipefail
+          [[ "$BRANCH" =~ ^gate/([0-9a-f]{40})$ ]]
+          sha="${BASH_REMATCH[1]}"
+          test "$(cat "requests/regression/$sha")" = "$sha"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.CI_KEY }}
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: ${{ steps.candidate.outputs.sha }}
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - name: Verify exact compiler SHA
+        env:
+          EXPECTED: ${{ steps.candidate.outputs.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          echo "Compiler candidate: $EXPECTED" >> "$GITHUB_STEP_SUMMARY"
+      - name: Verify dependency access
+        run: |
+          bash tools/configure_github_ssh_host.sh
+          git ls-remote ssh://git@github.com/bingordo/oberon.git HEAD >/dev/null
+      - name: Verify preinstalled Rust and Clippy
+        run: |
+          rustc --version
+          cargo --version
+          cargo clippy --version
+      - name: Configure persistent local build cache and report CPU capacity
+        run: |
+          mkdir -p "$HOME/.cache/compiler/ci-gate-target"
+          echo "CARGO_TARGET_DIR=$HOME/.cache/compiler/ci-gate-target" >> "$GITHUB_ENV"
+          echo "CARGO_INCREMENTAL=1" >> "$GITHUB_ENV"
+          command -v riscv64-linux-gnu-gcc
+          nproc
+          lscpu || true
+          free -h || true
+          grep -E 'Cpus_allowed_list|Mems_allowed_list' /proc/self/status || true
+          cat /sys/fs/cgroup/cpu.max /sys/fs/cgroup/memory.max 2>/dev/null || true
+      - name: Verify committed x86 forms are regenerated from source descriptions
+        run: python3 tools/regen_x86_forms.py --check
+      - name: Test all compiler crates with the actual pinned Oberon frontend
+        run: time cargo test --workspace
+      - name: Clippy entire compiler including driver
+        run: time cargo clippy --workspace --all-targets -- -D warnings
+      - name: Build release executable and run native Oberon/C oracle
+        env:
+          SKIP_WORKSPACE_TESTS: "1"
+        run: bash tests/full_integration.sh
+      - name: Identify pinned Oberon revision and Rust toolchain
+        id: oberon-cache-key
+        shell: bash
+        run: |
+          set -euo pipefail
+          rev="$(python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          with Path("crates/driver/Cargo.toml").open("rb") as f:
+              print(tomllib.load(f)["dependencies"]["oberon-front-ir"]["rev"])
+          PY
+          )"
+          [[ "$rev" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
+          echo "rust=$(rustc --version | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+      - name: Restore pinned Oberon reference binaries
+        id: oberon-tools-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/oberon-tools
+          key: oberon-tools-${{ runner.os }}-${{ runner.arch }}-${{ steps.oberon-cache-key.outputs.rust }}-${{ steps.oberon-cache-key.outputs.rev }}-v1
+      - name: Build Oberon reference binaries on cache miss
+        if: steps.oberon-tools-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d "$RUNNER_TEMP/oberon-fuzzer.XXXXXX")
+          git clone --quiet ssh://git@github.com/bingordo/oberon.git "$work"
+          git -C "$work" checkout --quiet "${{ steps.oberon-cache-key.outputs.rev }}"
+          cargo build --manifest-path "$work/oberon/Cargo.toml" \
+            --bin obgen --bin obc
+          mkdir -p "$RUNNER_TEMP/oberon-tools"
+          cp "$work/oberon/target/debug/obgen" \
+             "$work/oberon/target/debug/obc" \
+             "$RUNNER_TEMP/oberon-tools/"
+      - name: Check restored Oberon tools
+        shell: bash
+        run: |
+          test -x "$RUNNER_TEMP/oberon-tools/obgen"
+          test -x "$RUNNER_TEMP/oberon-tools/obc"
+      - name: Differential Oberon fuzz — new compiler, C and Cranelift
+        shell: bash
+        env:
+          FUZZ_SEEDS: '32'
+        run: |
+          set -euo pipefail
+          export OBGEN="$RUNNER_TEMP/oberon-tools/obgen"
+          export OBC="$RUNNER_TEMP/oberon-tools/obc"
+          export FUZZ_WORK="$RUNNER_TEMP/compiler-fuzz"
+          bash tests/oberon_fuzz.sh
+      - name: Differential fixed-array fuzz — native, C and Cranelift
+        shell: bash
+        env:
+          FUZZ_VARIANT: array
+          FUZZ_SEEDS: '8'
+        run: |
+          set -euo pipefail
+          export OBGEN="$RUNNER_TEMP/oberon-tools/obgen"
+          export OBC="$RUNNER_TEMP/oberon-tools/obc"
+          export FUZZ_WORK="$RUNNER_TEMP/compiler-array-fuzz"
+          bash tests/oberon_fuzz.sh
+      - name: Retain failing deterministic array seeds
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: oberon-array-fuzz-failures
+          path: ${{ runner.temp }}/compiler-array-fuzz/
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Retain failing deterministic Oberon seeds
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: oberon-fuzz-failures
+          path: ${{ runner.temp }}/compiler-fuzz/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  regression-gate:
+    needs: full-integration
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          RESULT: ${{ needs.full-integration.result }}
+        run: test "$RESULT" = success
