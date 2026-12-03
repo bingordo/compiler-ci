@@ -1,0 +1,64 @@
+name: Vector packed CFG validation
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/verify-vector-foundations-3596.yml'
+permissions:
+  contents: read
+jobs:
+  packed-frame:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: 3b01b644dca3f24a234867e9dcbd944c12ea305d
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - name: Verify source and restrict workspace
+        working-directory: compiler
+        run: |
+          test "$(git rev-parse HEAD)" = 3b01b644dca3f24a234867e9dcbd944c12ea305d
+          printf '[workspace]\nresolver = "2"\nmembers = ["crates/ir", "crates/opt", "crates/backend", "crates/backend-x86", "crates/backend-aarch64", "crates/backend-riscv64", "crates/backend-wasm"]\n' > Cargo.toml
+          rm -f Cargo.lock
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: compiler -> target
+          key: vector-foundations
+      - name: Verify lane opcode admission and text/binary roundtrip
+        working-directory: compiler
+        run: cargo test -p compiler-ir --test native_integer_vector_types --test native_lane_ops --test native_vector_semantics --test native_memory_access
+      - name: All native backend library consumers
+        if: always()
+        working-directory: compiler
+        run: cargo check -p compiler-opt -p compiler-backend -p compiler-backend-x86 -p compiler-backend-aarch64 -p compiler-backend-riscv64 -p compiler-backend-wasm --lib
+      - name: Check IR library tests including operand visitor
+        if: always()
+        working-directory: compiler
+        run: cargo test -p compiler-ir --lib
+      - name: Test shared vector legalization
+        if: always()
+        working-directory: compiler
+        run: cargo test -p compiler-backend --test vector_scalarize
+      - name: Execute scalarized, mixed-module and exact-width packed tail arithmetic and memory
+        if: always()
+        working-directory: compiler
+        run: cargo test -p compiler-backend-x86 --test vector_scalarize_native --test vector_memory_native --test vector_packed_native
+      - name: Install AArch64 cross execution tools
+        if: always()
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
+      - name: Execute NEON exact-width and spill-pressure matrix
+        if: always()
+        working-directory: compiler
+        env:
+          COMPILER_TEST_AARCH64_QEMU: "1"
+        run: cargo test -p compiler-backend-aarch64 --test vector_packed_native
+      - name: Test mixed spill layout and symbolic packed frames
+        if: always()
+        working-directory: compiler
+        run: |
+          cargo test -p compiler-backend-aarch64 --lib
+          cargo test -p compiler-backend-x86 --lib
+          cargo test -p compiler-backend-x86 --test vector_frame_moves
