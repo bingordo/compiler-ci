@@ -1,0 +1,69 @@
+name: BT4 Wasm harness comparison
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/bt4-wasm-harness-ab.yml']
+permissions:
+  contents: read
+jobs:
+  wasm:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'bt4/wasm-harness-ab-f324aa92'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: 3a14e5b713d715b38b3ce52a2a76c87780d2dad9
+          path: baseline
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: f324aa92cedfaa79518893530c2be29e0b977e9b
+          path: candidate
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - name: Verify revisions and tools
+        run: |
+          test "$(git -C baseline rev-parse HEAD)" = 3a14e5b713d715b38b3ce52a2a76c87780d2dad9
+          test "$(git -C candidate rev-parse HEAD)" = f324aa92cedfaa79518893530c2be29e0b977e9b
+          git -C baseline rev-parse HEAD
+          git -C candidate rev-parse HEAD
+          rustc -Vv
+          node --version
+          cc --version
+      - name: Compare full Wasm suites
+        shell: bash
+        run: |
+          mkdir -p results
+          failed=0
+          for side in baseline candidate; do
+            (
+              cd "$side"
+              python3 - <<'PY'
+          from pathlib import Path
+          path = Path("Cargo.toml")
+          path.write_text(path.read_text().replace('"crates/driver", ', ''))
+          PY
+              /usr/bin/time -o "../results/$side.build-time" -f 'wall=%e user=%U system=%S' \
+                cargo test -p compiler-backend-wasm --all-targets --no-run &&
+              /usr/bin/time -o "../results/$side.test-time" -f 'wall=%e user=%U system=%S' \
+                cargo test -p compiler-backend-wasm --all-targets --no-fail-fast
+            ) 2>&1 | tee "results/$side.log" || failed=1
+            cat results/"$side".*-time
+          done
+          if [ "$failed" -eq 0 ]; then
+            for side in baseline candidate; do
+              awk '/^test .* \.\.\. (ok|ignored)/ { print }' "results/$side.log" | sort > "results/$side.tests"
+              test -s "results/$side.tests"
+            done
+            diff -u results/baseline.tests results/candidate.tests
+          fi
+          exit "$failed"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bt4-wasm-comparison
+          path: results/
