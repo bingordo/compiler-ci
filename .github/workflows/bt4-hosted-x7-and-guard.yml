@@ -1,4 +1,4 @@
-name: BT4 native AArch64 retirement validation
+name: BT4 hosted exact full workspace
 on:
   pull_request:
     branches: [main]
@@ -6,35 +6,45 @@ on:
 permissions:
   contents: read
 jobs:
-  focused:
+  workspace:
     if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'bt4/hosted-x7-and-guard'
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - suite: candidate
-            source: 88e4b89ef0561661e09975b1fb9e4230024b98e9
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
     steps:
+      - uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.CI_KEY }}
       - uses: actions/checkout@v4
         with:
           repository: bingordo/compiler
-          ref: ${{ matrix.source }}
+          ref: 88e4b89ef0561661e09975b1fb9e4230024b98e9
           ssh-key: ${{ secrets.CI_KEY }}
           persist-credentials: false
-      - name: Verify source and run focused exact regression
-        env:
-          EXPECTED: ${{ matrix.source }}
-          SUITE: ${{ matrix.suite }}
+      - name: Verify source and frontend access
         run: |
-          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          test "$(git rev-parse HEAD)" = "88e4b89ef0561661e09975b1fb9e4230024b98e9"
           git rev-parse HEAD
-          python3 - <<'PY'
-          from pathlib import Path
-          path = Path("Cargo.toml")
-          path.write_text(path.read_text().replace('"crates/driver", ', ''))
-          PY
-          test "$(uname -m)" = aarch64
+          bash tools/configure_github_ssh_host.sh
+          git ls-remote ssh://git@github.com/bingordo/oberon.git HEAD >/dev/null
+      - name: Install cross toolchains for compiler execution oracles
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y gcc-aarch64-linux-gnu libc6-dev-arm64-cross gcc-riscv64-linux-gnu libc6-dev-riscv64-cross qemu-user
+          node --version
+      - name: Audit retired interfaces and run complete workspace
+        shell: bash
+        run: |
+          set -euo pipefail
           python3 tools/check_bt4_backend_boundary.py
-          /usr/bin/time -f 'wall=%e user=%U system=%S' cargo test -p compiler-backend-aarch64 -p compiler-backend --no-fail-fast
+          python3 tools/check_mixed_function_export_boundary.py
+          /usr/bin/time -f 'wall=%e user=%U system=%S' cargo test --workspace --no-fail-fast 2>&1 | tee workspace.log
+      - name: Check all targets and report Clippy warnings
+        if: ${{ !cancelled() }}
+        run: cargo clippy --workspace --all-targets
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: bt4-workspace-log
+          path: workspace.log
