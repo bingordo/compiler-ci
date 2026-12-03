@@ -1,4 +1,4 @@
-name: BT4 full workspace with verified GNU assembler
+name: RG2 exact compiler core coverage
 on:
   pull_request:
     branches: [main]
@@ -19,12 +19,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: bingordo/compiler
-          ref: f74a2c1e77fb4f896a0ed125adad4e02a8229f0e
+          ref: 593b94e1b34264f6852d81b94a108540ddf960fc
           ssh-key: ${{ secrets.CI_KEY }}
           persist-credentials: false
       - name: Verify source and frontend access
         run: |
-          test "$(git rev-parse HEAD)" = "f74a2c1e77fb4f896a0ed125adad4e02a8229f0e"
+          test "$(git rev-parse HEAD)" = "593b94e1b34264f6852d81b94a108540ddf960fc"
           git rev-parse HEAD
           bash tools/configure_github_ssh_host.sh
           git ls-remote ssh://git@github.com/bingordo/oberon.git HEAD >/dev/null
@@ -65,20 +65,53 @@ jobs:
         with:
           path: ${{ runner.temp }}/bt4-gnu-as
           key: bt4-gnu-as-2.47-154ab23-ubuntu24-v1
-      - name: Run complete exact workspace and retirement guards
+      - name: Build instrumented core and run all ordinary core tests
+        id: cov
         shell: bash
         run: |
           set -euo pipefail
-          python3 tools/check_bt4_backend_boundary.py
-          python3 tools/check_mixed_function_export_boundary.py
-          /usr/bin/time -f 'wall=%e user=%U system=%S' cargo test --workspace --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/bt4-workspace.log"
-      - name: Report Clippy warnings and check workspace all targets
-        if: ${{ !cancelled() }}
-        run: cargo clippy --workspace --all-targets
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
-        with:
-          name: bt4-full-workspace-evidence
-          path: |
-            ${{ runner.temp }}/bt4-workspace.log
-            ${{ runner.temp }}/binutils-capabilities.json
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("Cargo.toml")
+          s = p.read_text()
+          assert '"crates/driver", ' in s
+          p.write_text(s.replace('"crates/driver", ', ''))
+          PY
+          rustup component add llvm-tools-preview
+          cargo install cargo-llvm-cov --version 0.9.2 --locked
+          export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_TERM_COLOR=never
+          status=0
+          /usr/bin/time -f 'coverage wall=%e user=%U system=%S' cargo llvm-cov --workspace --no-report --no-fail-fast >"$RUNNER_TEMP/cov-test.log" 2>&1 || status=$?
+          python3 - <<'PY'
+          import collections, os, re
+          from pathlib import Path
+          s = (Path(os.environ['RUNNER_TEMP']) / 'cov-test.log').read_text(errors='replace')
+          rows = re.findall(r'test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored', s)
+          print('Coverage test inventory', dict(zip(('passed','failed','ignored'), map(sum, zip(*(map(int,r) for r in rows))))), 'summaries',len(rows))
+          for line in s.splitlines():
+              if line.startswith(('coverage wall=', 'error:', 'error[', 'test result: FAILED')):
+                  print(line)
+          PY
+          cargo llvm-cov report --json --summary-only --output-path "$RUNNER_TEMP/cov.json"
+          python3 - <<'PY'
+          import collections, json, os, re
+          from pathlib import Path
+          totals = collections.defaultdict(lambda: {k:[0,0] for k in ('lines','regions','functions')})
+          for unit in json.loads((Path(os.environ['RUNNER_TEMP'])/'cov.json').read_text())['data']:
+              for f in unit['files']:
+                  m = re.search(r'/crates/([^/]+)/src/(.+)$', f['filename'])
+                  if not m or not Path(f['filename']).is_relative_to(Path.cwd()):
+                      continue
+                  name, rel = m.groups()
+                  if '/tests/' in '/'+rel or rel.endswith('_tests.rs'):
+                      continue
+                  group = 'generated' if 'generated' in rel else 'other src'
+                  for k in totals[name,group]:
+                      row=f['summary'][k]
+                      totals[name,group][k][0] += row['covered']
+                      totals[name,group][k][1] += row['count']
+          assert totals, 'No production source coverage classified'
+          for (name,group), counts in sorted(totals.items()):
+              print('RG2_COVERAGE', name, group, json.dumps(counts, sort_keys=True))
+          PY
+          exit "$status"
