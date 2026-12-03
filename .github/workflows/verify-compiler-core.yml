@@ -29,6 +29,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   ir-production-boundary:
+    if: github.event_name != 'pull_request' || !startsWith(github.head_ref, 'ci/hosted-core-candidate-')
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     outputs:
@@ -93,7 +94,7 @@ jobs:
         run: python3 -m unittest discover -s tools -p test_core_failure_receipt.py
 
   core:
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && (github.event_name != 'pull_request' || !startsWith(github.head_ref, 'ci/hosted-core-candidate-'))
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:
@@ -184,6 +185,74 @@ jobs:
               } | tee -a "$GITHUB_STEP_SUMMARY"
             fi
           done
+
+  hosted-candidate:
+    # Explicit same-repository candidate requests only; recurring gates unchanged.
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'ci/hosted-core-candidate-')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Resolve immutable candidate SHA
+        id: candidate
+        env:
+          REQUEST_BRANCH: ${{ github.head_ref }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$REQUEST_BRANCH" =~ ^ci/hosted-core-candidate-([0-9a-f]{40})$ ]]
+          echo "sha=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: ${{ steps.candidate.outputs.sha }}
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - name: Verify source and selector
+        working-directory: compiler
+        env:
+          EXPECTED: ${{ steps.candidate.outputs.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          echo "Compiler candidate: $EXPECTED" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -m unittest discover -s tools -p test_affected_crates.py
+      - name: Install native and cross-target test dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gdb gcc-riscv64-linux-gnu libc6-dev-riscv64-cross qemu-user
+          node --version
+          riscv64-linux-gnu-gcc --version
+          qemu-riscv64 --version
+      - name: Prepare independent compiler workspace
+        working-directory: compiler
+        run: |
+          cat > Cargo.toml <<'EOF'
+          [workspace]
+          resolver = "2"
+          members = ["crates/ir-macros", "crates/ir", "crates/opt", "crates/backend", "crates/backend-x86", "crates/backend-aarch64", "crates/backend-riscv64", "crates/backend-wasm", "crates/lto-plugin-core"]
+          EOF
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: compiler -> target
+          key: hosted-expanded-core
+      - name: Run the expanded core workflow's source guards
+        working-directory: compiler
+        run: |
+          set -euo pipefail
+          bash tools/tests/cargo_local.sh
+          python3 tools/ir_compat_report.py --check
+          python3 tools/regen_x86_forms.py --check
+          python3 tools/check_bt4_backend_boundary.py
+      - name: Test eight independent packages
+        working-directory: compiler
+        run: |
+          cargo test --no-fail-fast -p compiler-ir-macros -p compiler-ir -p compiler-opt -p compiler-backend -p compiler-backend-x86 -p compiler-backend-riscv64 -p compiler-backend-wasm -p compiler-lto-plugin-core
+      - name: Check lints without blocking on warnings
+        if: success() || failure()
+        working-directory: compiler
+        run: |
+          cargo clippy --all-targets -p compiler-ir-macros -p compiler-ir -p compiler-opt -p compiler-backend -p compiler-backend-x86 -p compiler-backend-riscv64 -p compiler-backend-wasm -p compiler-lto-plugin-core
 
   pr-core:
     # Reuse the revision already resolved by the boundary job, even if a
