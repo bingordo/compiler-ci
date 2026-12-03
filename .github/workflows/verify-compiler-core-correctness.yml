@@ -109,6 +109,44 @@ jobs:
           workspaces: compiler -> target
           key: native-cfg-correctness-v1
           cache-workspace-crates: 'true'
+      # Track the transitive compiler inputs used by the S23 timing test.
+      - name: Fingerprint S23 timing inputs
+        if: steps.validated.outputs.cache-hit != 'true' || inputs.force_recheck
+        id: s23-inputs
+        working-directory: compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          fingerprint="$(git ls-tree HEAD -- Cargo.toml Cargo.lock rust-toolchain rust-toolchain.toml .cargo crates/ir crates/opt crates/backend crates/backend-x86 crates/backend-aarch64 | git hash-object --stdin)"
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+      - name: Look up passing S23 timing inputs
+        if: steps.s23-inputs.outputs.fingerprint != ''
+        id: s23-validated
+        uses: actions/cache/restore@v4
+        with:
+          path: .s23-timing-validated
+          key: s23-timing-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.s23-inputs.outputs.fingerprint }}
+          lookup-only: true
+      - name: Run S23 compile timing for changed inputs
+        if: steps.s23-inputs.outputs.fingerprint != '' && (steps.s23-validated.outputs.cache-hit != 'true' || inputs.force_recheck)
+        working-directory: compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test -p compiler-backend-x86 --test native_s23_profitability native_s23_compile_timing -- --ignored --exact --nocapture --test-threads=1 | tee "$RUNNER_TEMP/s23-timing.log"
+          grep -F 'S23_NATIVE_COST ' "$RUNNER_TEMP/s23-timing.log"
+          grep -F 'S23_OPTIMIZER_OVERHEAD ' "$RUNNER_TEMP/s23-timing.log"
+          grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/s23-timing.log"
+          mkdir -p ../.s23-timing-validated
+          git rev-parse HEAD > ../.s23-timing-validated/source-sha.txt
+          cat "$RUNNER_TEMP/s23-timing.log" >> "$GITHUB_STEP_SUMMARY"
+      - name: Remember passing S23 timing inputs
+        if: steps.s23-inputs.outputs.fingerprint != '' && steps.s23-validated.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .s23-timing-validated
+          key: s23-timing-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.s23-inputs.outputs.fingerprint }}
+
       - name: P18 x86 native mutant witness and no-op oracle sensitivity
         if: steps.validated.outputs.cache-hit != 'true' || inputs.force_recheck
         shell: bash
