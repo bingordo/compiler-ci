@@ -26,6 +26,35 @@ jobs:
           export CARGO_NET_GIT_FETCH_WITH_CLI=true
           export CARGO_TARGET_DIR="$HOME/.cache/compiler/ir-source-loc-target"
           set +e
+          # Only compiler-confirmed missing fields in fixtures; production rewrites need provenance review.
+          cargo check --workspace --all-targets --keep-going --message-format=json > "$RUNNER_TEMP/source-loc-report/diagnostics.jsonl" 2>&1 || true
+          python3 - <<'PY'
+          import json, pathlib, re, os
+          edits = {}
+          for line in pathlib.Path(os.environ["RUNNER_TEMP"], "source-loc-report/diagnostics.jsonl").read_text().splitlines():
+              try: d = json.loads(line)
+              except ValueError: continue
+              if d.get("reason") != "compiler-message": continue
+              m = d["message"]
+              if (m.get("code") or {}).get("code") != "E0063" or "missing field `loc`" not in m["message"] or "TypedInstruction" not in m["message"]: continue
+              for span in m["spans"]:
+                  if not span["is_primary"]: continue
+                  p = pathlib.Path(span["file_name"]).resolve()
+                  if not p.is_relative_to(pathlib.Path.cwd()) or not p.is_file(): continue
+                  if not ({"tests", "examples"} & set(p.parts) or p.name.endswith("_tests.rs")): continue
+                  data = p.read_bytes()
+                  match = re.match(rb"TypedInstruction\s*\{", data[span["byte_start"]:])
+                  if match: edits.setdefault(p, set()).add(span["byte_start"] + match.end())
+          for p, offsets in edits.items():
+              data = p.read_bytes()
+              for offset in sorted(offsets, reverse=True):
+                  data = data[:offset] + b" loc: Default::default()," + data[offset:]
+              p.write_bytes(data)
+          print("Migrated", sum(map(len, edits.values())), "constructors in", len(edits), "files")
+          PY
+          git diff --check
+          git diff > "$RUNNER_TEMP/source-loc-report/fixture-migration.patch"
+          git diff --stat
           cargo check --workspace --all-targets --keep-going > "$RUNNER_TEMP/source-loc-report/check.log" 2>&1
           rc=$?
           cat "$RUNNER_TEMP/source-loc-report/check.log"
