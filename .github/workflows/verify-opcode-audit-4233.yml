@@ -1,0 +1,76 @@
+name: Opcode audit PR 4233 final regression
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/verify-opcode-audit-4233.yml'
+permissions:
+  contents: read
+jobs:
+  diagnose-x86:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        source: [024ad840aa74b61001006b2d74c70f156082a3fe, 6d5591c6ba6e6cc589446ec1f595e7533e4c3cc2]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: ${{ matrix.source }}
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - name: Verify checkout
+        working-directory: compiler
+        run: test "$(git rev-parse HEAD)" = "${{ matrix.source }}"
+      - name: Install GDB
+        run: sudo apt-get update -qq && sudo apt-get install -y gdb
+      - name: Isolate compiler backend workspace
+        working-directory: compiler
+        run: |
+          cat > Cargo.toml <<'EOF'
+          [workspace]
+          resolver = "2"
+          members = ["crates/ir", "crates/ir-macros", "crates/opt", "crates/backend", "crates/backend-x86", "crates/backend-aarch64", "crates/backend-riscv64", "crates/backend-wasm"]
+          EOF
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: compiler -> target
+          key: opcode-audit-x86
+      - name: Compare x86 integration failures with baseline
+        working-directory: compiler
+        run: |
+          set -o pipefail
+          cargo test -p compiler-backend-x86 --tests --no-fail-fast 2>&1 | tee /tmp/x86-audit.log
+  other-backends:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: 024ad840aa74b61001006b2d74c70f156082a3fe
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - name: Verify exact source
+        working-directory: compiler
+        run: test "$(git rev-parse HEAD)" = "024ad840aa74b61001006b2d74c70f156082a3fe"
+      - name: Install execution tools
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends qemu-user gcc-riscv64-linux-gnu libc6-dev-riscv64-cross binutils-riscv64-linux-gnu nodejs
+      - name: Isolate workspace
+        working-directory: compiler
+        run: |
+          cat > Cargo.toml <<'EOF'
+          [workspace]
+          resolver = "2"
+          members = ["crates/ir", "crates/ir-macros", "crates/opt", "crates/backend", "crates/backend-x86", "crates/backend-aarch64", "crates/backend-riscv64", "crates/backend-wasm"]
+          EOF
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: compiler -> target
+          key: opcode-audit
+      - name: RISC-V and Wasm regressions
+        working-directory: compiler
+        run: cargo test -p compiler-backend-riscv64 -p compiler-backend-wasm --all-targets --no-fail-fast
