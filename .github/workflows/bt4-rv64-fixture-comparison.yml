@@ -1,4 +1,4 @@
-name: RG2 exact compiler core coverage
+name: RG2 x86 and Wasm gap census
 on:
   pull_request:
     branches: [main]
@@ -81,7 +81,7 @@ jobs:
           cargo install cargo-llvm-cov --version 0.9.2 --locked
           export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_TERM_COLOR=never
           status=0
-          /usr/bin/time -f 'coverage wall=%e user=%U system=%S' cargo llvm-cov --workspace --no-report --no-fail-fast >"$RUNNER_TEMP/cov-test.log" 2>&1 || status=$?
+          /usr/bin/time -f 'coverage wall=%e user=%U system=%S' cargo llvm-cov -p compiler-backend-x86 -p compiler-backend-wasm --no-report --no-fail-fast >"$RUNNER_TEMP/cov-test.log" 2>&1 || status=$?
           python3 - <<'PY'
           import collections, os, re
           from pathlib import Path
@@ -89,10 +89,10 @@ jobs:
           rows = re.findall(r'test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored', s)
           print('Coverage test inventory', dict(zip(('passed','failed','ignored'), map(sum, zip(*(map(int,r) for r in rows))))), 'summaries',len(rows))
           for line in s.splitlines():
-              if line.startswith(('coverage wall=', 'error:', 'error[', 'test result: FAILED')):
+              if line.startswith(('coverage wall=', 'test result: FAILED')):
                   print(line)
           PY
-          cargo llvm-cov report --json --summary-only --output-path "$RUNNER_TEMP/cov.json"
+          cargo llvm-cov report --json --output-path "$RUNNER_TEMP/cov.json"
           python3 - <<'PY'
           import collections, json, os, re
           from pathlib import Path
@@ -113,5 +113,46 @@ jobs:
           assert totals, 'No production source coverage classified'
           for (name,group), counts in sorted(totals.items()):
               print('RG2_COVERAGE', name, group, json.dumps(counts, sort_keys=True))
+          PY
+          python3 - <<'PY'
+          import collections, json, os, re
+          from pathlib import Path
+          doc=json.loads((Path(os.environ['RUNNER_TEMP'])/'cov.json').read_text())
+          groups = [
+              ('register allocation and frames', r'regalloc|allocat|spill|stack|frame|parallel_copy'),
+              ('instruction selection and lowering', r'select|lower|legaliz|machine_typeid'),
+              ('assembly and instruction encoding', r'asm|assembl|encoder|encoding|xed|opcode'),
+              ('object format and linking', r'elf|reloc|link|object|binary|emit'),
+              ('ABI and calls', r'abi|call|signature|vararg'),
+              ('control flow and traps', r'control|branch|cfg|trap|block|switch'),
+              ('memory and data', r'memory|addr|load|store|global|data'),
+          ]
+          totals=collections.defaultdict(lambda:[0,0,0,0,0])
+          for unit in doc['data']:
+              for f in unit['functions']:
+                  locs=f['filenames']
+                  regs=collections.defaultdict(list)
+                  for reg in f['regions']:
+                      if reg[7] == 0:
+                          regs[reg[5]].append(reg[4])
+                  for idx, hits in regs.items():
+                      m=re.search(r'/crates/(backend-(?:x86|wasm))/src/(.+)
+,locs[idx])
+                      if not m or not Path(locs[idx]).is_relative_to(Path.cwd()):
+                          continue
+                      crate, path=m.groups()
+                      if '/tests/' in '/'+path or path.endswith('_tests.rs'):
+                          continue
+                      name=f['name'].lower()
+                      group='generated' if 'generated' in path else next((g for g,p in groups if re.search(p,path.lower()+' '+name)), 'other')
+                      row=totals[crate,group]
+                      row[0]+=len(hits)
+                      row[1]+=sum(h==0 for h in hits)
+                      row[2]+=1
+                      row[3]+=not any(hits)
+                      row[4]+=any(hits) and not all(hits)
+          assert {k[0] for k in totals}=={'backend-x86','backend-wasm'}
+          for (crate,group),row in sorted(totals.items()):
+              print('RG2_GAP',crate,group,json.dumps(dict(zip(('regions','missed_regions','function_file_entries','unreached_entries','partially_reached_entries'),row))))
           PY
           exit "$status"
