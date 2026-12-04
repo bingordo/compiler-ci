@@ -1,0 +1,102 @@
+name: Diagnose AArch64 hello-world code generation
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: ['.github/workflows/diagnose-aarch64-hello-codegen.yml']
+permissions:
+  contents: read
+jobs:
+  aarch64-hello-codegen:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: main
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.CI_KEY }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: compiler -> target
+      - name: Install LLVM disassembler
+        run: sudo apt-get update && sudo apt-get install -y llvm
+      - name: Build production compiler
+        run: cargo build --manifest-path compiler/Cargo.toml -p compiler --bin compiler
+      - name: Capture hello-world and tiny-kernel AArch64 assembly
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          cat > artifacts/hello.c <<'EOF'
+          int puts(const char *);
+          int main(void) { puts("Hello, world!"); return 0; }
+          EOF
+          cat > artifacts/kernels.c <<'EOF'
+          int ret0(void) { return 0; }
+          int identity(int x) { return x; }
+          int add(int a, int b) { return a+b; }
+          int load(const int *p) { return *p; }
+          void store(int *p, int x) { *p=x; }
+          int call1(int (*f)(int), int x) { return f(x); }
+          EOF
+          c="$PWD/compiler/target/debug/compiler"
+          echo "COMPILER_SHA=$(git -C compiler rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+          for name in hello kernels; do
+            gcc -O2 -g0 -S "artifacts/$name.c" -o "artifacts/$name.gcc.s"
+            clang -O2 -g0 -S "artifacts/$name.c" -o "artifacts/$name.clang.s"
+            gcc -O2 -g0 -c "artifacts/$name.c" -o "artifacts/$name.gcc.o"
+            clang -O2 -g0 -c "artifacts/$name.c" -o "artifacts/$name.clang.o"
+            llvm-objdump -dr "artifacts/$name.gcc.o" > "artifacts/$name.gcc.objdump"
+            llvm-objdump -dr "artifacts/$name.clang.o" > "artifacts/$name.clang.objdump"
+            # Keep the reference artifacts even if the production frontend
+            # does not yet support a specific AArch64 lowering.
+            if "$c" "artifacts/$name.c" --language mini-c --target aarch64 --emit asm -o "artifacts/$name.ours.s" >"artifacts/$name.stdout" 2>"artifacts/$name.stderr"; then
+              echo "$name=ASM_OK" | tee -a artifacts/status.txt
+            else
+              echo "$name=ASM_FAILED" | tee -a artifacts/status.txt
+            fi
+            if "$c" "artifacts/$name.c" --language mini-c --target aarch64 --emit obj -o "artifacts/$name.ours.o" >>"artifacts/$name.stdout" 2>>"artifacts/$name.stderr"; then
+              llvm-objdump -dr "artifacts/$name.ours.o" > "artifacts/$name.ours.objdump"
+              echo "$name=OBJECT_OK" | tee -a artifacts/status.txt
+            else
+              echo "$name=OBJECT_FAILED" | tee -a artifacts/status.txt
+            fi
+          done
+          if grep -q '_FAILED' artifacts/status.txt; then
+            echo 'Compiler AArch64 output failed; see uploaded stderr artifacts' >&2
+            exit 1
+          fi
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          names=('ret0','identity','add','load','store','call1')
+          def counts(p):
+              out={}; current=None
+              for line in p.read_text().splitlines():
+                  m=re.match(r'^([0-9a-f]+) <([^>]+)>:$',line)
+                  if m:
+                      current=m[2];out.setdefault(current,0)
+                  elif current and re.match(r'^\s*[0-9a-f]+:\s+[0-9a-f]{8}\s',line):
+                      out[current]+=1
+              return out
+          tables={key:counts(Path(f'artifacts/kernels.{key}.objdump')) for key in ('ours','gcc','clang') if Path(f'artifacts/kernels.{key}.objdump').exists()}
+          lines=['function,ours_instructions,gcc_instructions,clang_instructions']
+          for n in names:
+              lines.append(','.join([n]+[str(tables.get(k,{}).get(n,'')) for k in ('ours','gcc','clang')]))
+          Path('artifacts/code-quality.csv').write_text('\n'.join(lines)+'\n')
+          with open(__import__('os').environ['GITHUB_STEP_SUMMARY'],'a') as f:
+              f.write('## AArch64 tiny kernels (instruction counts)\n\n')
+              f.write('| Function | Compiler | GCC -O2 | Clang -O2 |\n|---|---:|---:|---:|\n')
+              for line in lines[1:]:
+                  f.write('| '+' | '.join(line.split(','))+' |\n')
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: aarch64-hello-codegen
+          path: artifacts/
