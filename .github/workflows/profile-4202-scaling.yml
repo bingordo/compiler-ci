@@ -1,0 +1,84 @@
+name: DAG certificate caching AB 4202
+on:
+  pull_request:
+    paths: ['.github/workflows/profile-4202-scaling.yml']
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.head_ref == 'ci/4202-scaling-profile'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.CI_KEY }}
+      - run: ssh-keyscan github.com >> ~/.ssh/known_hosts
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: 07e35f80b7f718c03a5cc7ae1aaf2493bf041747
+          fetch-depth: 0
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build both exact revisions with shared build cache
+        working-directory: compiler
+        run: |
+          set -euxo pipefail
+          root=/tmp/profile4202
+          mkdir -p "$root"
+          git fetch git@github.com:bingordo/compiler.git 258430e76d723c7383b966ce5c3bd37fcead4dba
+          python3 tools/source_compile_corpus.py --out "$root/corpus"
+          for rev in base candidate; do
+            if [ "$rev" = candidate ]; then git checkout --detach 258430e76d723c7383b966ce5c3bd37fcead4dba; fi
+            git rev-parse HEAD | tee "$root/$rev.sha"
+            cargo build -p compiler --bin compiler
+            cp target/debug/compiler "$root/$rev-debug"
+            cargo build --release -p compiler --bin compiler
+            cp target/release/compiler "$root/$rev-release"
+          done
+      - name: Verify instruction matcher and feature legality tests
+        working-directory: compiler
+        run: |
+          set -euxo pipefail
+          cargo test -p compiler-backend-x86 --lib dag_match
+      - name: Compare interleaved wall times and require byte-identical output
+        working-directory: compiler
+        run: |
+          set -euxo pipefail
+          python3 - <<'PY'
+          import pathlib, subprocess, statistics, time, json, hashlib
+          root=pathlib.Path("/tmp/profile4202")
+          cases=sorted((root/"corpus/mini_c").glob("*.c"))
+          (root/"minimal.c").write_text("int f(void) { return 1; }\n")
+          cases.insert(0,root/"minimal.c")
+          out=root/"out.o"
+          with (root/"ab.jsonl").open("w") as f:
+              for mode in ("debug","release"):
+                  for src in cases:
+                      samples={"base":[],"candidate":[]}
+                      hashes=set()
+                      for i in range(22):
+                          for rev in (("base","candidate") if i%2==0 else ("candidate","base")):
+                              out.unlink(missing_ok=True)
+                              cmd=[str(root/f"{rev}-{mode}"),str(src),"--target","x86_64","--emit","obj","-o",str(out)]
+                              start=time.perf_counter_ns()
+                              subprocess.run(cmd,check=True,capture_output=True,timeout=120)
+                              ms=(time.perf_counter_ns()-start)/1e6
+                              blob=out.read_bytes()
+                              assert blob.startswith(b"\x7fELF")
+                              hashes.add(hashlib.sha256(blob).hexdigest())
+                              if i>=2: samples[rev].append(ms)
+                      assert len(hashes)==1,(mode,src,hashes)
+                      row=dict(mode=mode,case=src.stem,base_ms=statistics.median(samples["base"]),candidate_ms=statistics.median(samples["candidate"]),samples=samples,object_sha256=next(iter(hashes)))
+                      print(json.dumps(row),flush=True); f.write(json.dumps(row)+"\n"); f.flush()
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dag-certificate-ab-4202
+          path: |
+            /tmp/profile4202/*.sha
+            /tmp/profile4202/ab.jsonl
