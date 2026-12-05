@@ -1,4 +1,4 @@
-name: Source location constructor migration
+name: Source location regression
 on:
   push:
     branches: [ir-source-loc-migration]
@@ -6,70 +6,23 @@ on:
 permissions:
   contents: read
 jobs:
-  migrate:
+  regression:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
         with:
           repository: bingordo/compiler
           ref: 8658fcccd2beac3151725cacb58cb3ec6ce937e9
           ssh-key: ${{ secrets.CI_KEY }}
-          persist-credentials: true
-      - name: Enumerate constructors and compile errors
+          persist-credentials: false
+      - name: Validate exact candidate
         shell: bash
         run: |
-          mkdir -p "$RUNNER_TEMP/source-loc-report"
-          git grep -n -E 'TypedInstruction[[:space:]]*\{' -- '*.rs' > "$RUNNER_TEMP/source-loc-report/constructors.txt"
-
+          git rev-parse HEAD
           git config --global url.https://github.com/.insteadOf ssh://git@github.com/
           export CARGO_NET_GIT_FETCH_WITH_CLI=true
-          export CARGO_TARGET_DIR="$HOME/.cache/compiler/ir-source-loc-target"
-          set +e
-          # Only compiler-confirmed missing fields in fixtures; production rewrites need provenance review.
-          cargo check --workspace --all-targets --keep-going --message-format=json > "$RUNNER_TEMP/source-loc-report/diagnostics.jsonl" 2>&1 || true
-          python3 - <<'PY'
-          import json, pathlib, re, os
-          edits = {}
-          for line in pathlib.Path(os.environ["RUNNER_TEMP"], "source-loc-report/diagnostics.jsonl").read_text().splitlines():
-              try: d = json.loads(line)
-              except ValueError: continue
-              if d.get("reason") != "compiler-message": continue
-              m = d["message"]
-              if (m.get("code") or {}).get("code") != "E0063" or "missing field `loc`" not in m["message"] or "TypedInstruction" not in m["message"]: continue
-              for span in m["spans"]:
-                  if not span["is_primary"]: continue
-                  p = pathlib.Path(span["file_name"]).resolve()
-                  if not p.is_relative_to(pathlib.Path.cwd()) or not p.is_file(): continue
-                  if not ({"tests", "examples"} & set(p.parts) or p.name.endswith("_tests.rs")): continue
-                  data = p.read_bytes()
-                  match = re.match(rb"(?:[A-Za-z_]\w*::)*[A-Za-z_]\w*\s*\{", data[span["byte_start"]:])
-                  if match: edits.setdefault(p, set()).add(span["byte_start"] + match.end())
-          for p, offsets in edits.items():
-              data = p.read_bytes()
-              for offset in sorted(offsets, reverse=True):
-                  data = data[:offset] + b" loc: Default::default()," + data[offset:]
-              p.write_bytes(data)
-          print("Migrated", sum(map(len, edits.values())), "constructors in", len(edits), "files")
-          PY
-          git diff --check
-          git diff > "$RUNNER_TEMP/source-loc-report/fixture-migration.patch"
-          git diff --stat
-          python3 - <<'PY'
-          import json, pathlib, subprocess
-          for path in subprocess.check_output(["git", "diff", "--name-only", "-z"]).decode().split("\0"):
-              if path:
-                  data=json.dumps({"path":path,"mode":"100644","type":"blob","content":pathlib.Path(path).read_text()}, ensure_ascii=True)
-                  for i in range(0,len(data),8000):
-                      print("MIGRATED_CHUNK "+json.dumps([path,i,data[i:i+8000]]))
-          PY
-          cargo check --workspace --all-targets --keep-going > "$RUNNER_TEMP/source-loc-report/check.log" 2>&1
-          rc=$?
-          cat "$RUNNER_TEMP/source-loc-report/check.log"
-          if [ "$rc" -ne 0 ]; then exit "$rc"; fi
-          cargo test -p compiler-ir --test source_loc --no-fail-fast && cargo test --workspace --no-fail-fast
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: source-loc-report
-          path: ${{ runner.temp }}/source-loc-report
+          cargo check --workspace --all-targets --keep-going
+          cargo test -p compiler-ir --test source_loc --no-fail-fast
+          cargo test --workspace --no-fail-fast
+          git diff --exit-code
