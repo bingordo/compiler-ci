@@ -1,0 +1,112 @@
+name: Csmith exact current-main corpus replay
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/csmith-current-main-4366.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: 437769c978612b7eb9de0d9539d0a6c00601b13f
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - name: Verify exact source and frontend
+        run: |
+          test "$(git -C compiler rev-parse HEAD)" = 437769c978612b7eb9de0d9539d0a6c00601b13f
+          grep 'rev =' compiler/tools/mini-c-driver/Cargo.toml
+          sed -i 's|ssh://git@github.com/bingordo/mini-c.git|https://github.com/bingordo/mini-c.git|g' compiler/tools/mini-c-driver/Cargo.toml
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: compiler/tools/mini-c-driver -> target
+          key: minic-native-hexfloat
+      - name: Harness tests
+        run: |
+          cd compiler/tools
+          python3 -m unittest test_csmith_probe
+          python3 -m py_compile csmith_probe.py
+      - name: Adapter and GCC aggregate interoperability
+        run: cargo test --manifest-path compiler/tools/mini-c-driver/Cargo.toml --lib --test bitfield_integer_abi --test mixed_bitfield_storage --test integer_union_abi --test bitfield_pointer_abi --test aggregate_places --test aggregate_variadic_abi
+      - name: Build native driver
+        if: success() || failure()
+        run: cargo build --manifest-path compiler/tools/mini-c-driver/Cargo.toml --bin compiler-mini-c
+      - uses: actions/download-artifact@v4
+        if: success() || failure()
+        with:
+          name: postmerge-bitfield-storage-evidence
+          run-id: '46163897711'
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/original
+      - name: Replay all original manifests and exact unrestricted seeds
+        if: success() || failure()
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -qq -y --no-install-recommends csmith libcsmith-dev gcc clang
+          header=$(dpkg -L libcsmith-dev | grep '/csmith.h$' | head -n1)
+          gcc --version
+          clang --version
+          compiler_sha=$(git -C compiler rev-parse HEAD)
+          frontend=$(PYTHONPATH=compiler/tools python3 -c 'from csmith_probe import pinned_frontend_revision; import sys; print(pinned_frontend_revision(open(sys.argv[1]).read()))' compiler/tools/mini-c-driver/Cargo.toml)
+          original="$RUNNER_TEMP/original"
+          output="$RUNNER_TEMP/current"
+          failure=0
+          replay() {
+            local profile="$1" minimum="$2"
+            shift 2
+            python3 compiler/tools/csmith_probe.py --probe --cases-dir "$original/$profile/cases" --artifacts-dir "$output/$profile/results" --include-dir "$(dirname "$header")" --preprocess-c --driver "$PWD/compiler/tools/mini-c-driver/target/debug/compiler-mini-c" --compiler-sha "$compiler_sha" --frontend-sha "$frontend" --minimum-native "$minimum" --compile-timeout 30 --run-timeout 5 --max-wall-seconds 360 "$@" || failure=1
+          }
+          for profile in restricted-combined restricted-widths restricted-control restricted-storage restricted-arrays restricted-pointers restricted-structs restricted-compound restricted-observable restricted-bitfields restricted-unions restricted-volatile strict-64; do
+            extra=(--omit-unreferenced-static-bodies)
+            case "$profile" in
+              restricted-combined|restricted-widths|restricted-bitfields|restricted-unions) minimum=16;;
+              restricted-control) minimum=14;;
+              restricted-storage) minimum=1;;
+              restricted-arrays|restricted-pointers) minimum=32;;
+              restricted-structs|restricted-compound) minimum=31;;
+              restricted-observable) minimum=8; extra=();;
+              restricted-volatile) minimum=3;;
+              strict-64) minimum=63; extra=();;
+            esac
+            replay "$profile" "$minimum" "${extra[@]}"
+          done
+          for seed in $(seq 1 16); do
+            minimum=0
+            case "$seed" in 5|13|14) minimum=1;; esac
+            replay "unrestricted/seed-$seed" "$minimum"
+          done
+          python3 - "$original" "$output" <<'PY'
+          import collections,json,pathlib,sys
+          old,new=map(pathlib.Path,sys.argv[1:])
+          totals=collections.Counter()
+          for seed in range(1,17):
+              root=pathlib.Path("unrestricted")/f"seed-{seed}"/"results"
+              path=new/root/"results.jsonl"
+              if not path.exists():
+                  totals["missing"]+=1
+                  continue
+              row=json.loads(path.read_text())
+              prev=json.loads((old/root/"results.jsonl").read_text())
+              assert row["source_sha256"]==prev["source_sha256"]
+              print("UNRESTRICTED_CASE",seed,row["classification"],row.get("frontend_diagnostic"),row.get("frontend_location"),row.get("compiler",{}).get("stderr_preview"),flush=True)
+              if row.get("preprocessed_sha256")!=prev.get("preprocessed_sha256"):
+                  print("PREPROCESS_CHANGED",seed,flush=True)
+              totals[row["classification"]]+=1
+          print("UNRESTRICTED_TOTAL",dict(totals),flush=True)
+          assert sum(totals.values())==16 and not totals["missing"]
+          PY
+          exit "$failure"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: csmith-current-main-evidence
+          path: ${{ runner.temp }}/current
+          retention-days: 14
