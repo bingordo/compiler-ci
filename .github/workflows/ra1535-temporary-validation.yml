@@ -1,0 +1,65 @@
+name: Temporary RA1535 exact-SHA validation
+on:
+  push:
+    branches: [ci-ra1535-rax-edge-local]
+    paths:
+      - '.github/workflows/ra1535-temporary-validation.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  statuses: write
+jobs:
+  x86-ra1535:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    steps:
+      - name: Checkout compiler at immutable candidate
+        uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: 19a00769a3aa1be136890625ac0b0e3deebb5492b
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - name: Verify source and prepare core workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "19a00769a3aa1be136890625ac0b0e3deebb5492b"
+          python3 - <<'PY'
+          from pathlib import Path
+          Path("Cargo.toml").write_text("""[workspace]
+          resolver = "2"
+          members = ["crates/ir", "crates/backend", "crates/backend-x86"]
+          """)
+          PY
+      - name: Cache compiled Rust dependencies
+        uses: Swatinem/rust-cache@v2
+      - name: Build and run x86 allocator tests
+        run: |
+          set -euo pipefail
+          cargo test -p compiler-backend-x86 --lib -- --nocapture
+          cargo test -p compiler-backend-x86 --test division_native -- --nocapture
+      - name: Publish exact-SHA validation status
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOB_RESULT: ${{ job.status }}
+          COMPILER_SHA: 19a00769a3aa1be136890625ac0b0e3deebb5492b
+        shell: bash
+        run: |
+          case "$JOB_RESULT" in
+            success) state=success ;;
+            failure) state=failure ;;
+            *) state=error ;;
+          esac
+          export STATE="$state"
+          python3 - <<'PY' > /tmp/ra1535-status.json
+          import json,os
+          print(json.dumps(dict(
+              state=os.environ["STATE"],
+              context="ra1535/exact-sha-x86",
+              description="compiler "+os.environ["COMPILER_SHA"][:12]+" x86: "+os.environ["JOB_RESULT"],
+              target_url=os.environ["GITHUB_SERVER_URL"]+"/"+os.environ["GITHUB_REPOSITORY"]+"/actions/runs/"+os.environ["GITHUB_RUN_ID"]
+          )))
+          PY
+          gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" --input /tmp/ra1535-status.json
