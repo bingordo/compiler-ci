@@ -281,7 +281,2733 @@ jobs:
           fi
           echo "probe_exit=$rc" >> "$GITHUB_OUTPUT"
           # A nonzero exit is a real failed acceptance gate, not a green probe.
+          if (( rc != 0 )); then exit "$rc"; fi
+          grep -q '^EDG_C_TYPEID_EXIT=0
+      - name: Generate small real mrustc compiler-ir executable C as reduction seed
+        if: always() && steps.translate.outcome == 'success'
+        shell: bash
+        working-directory: mrustc
+        env:
+          RUSTC_VERSION: '1.90.0'
+          MRUSTC_TARGET_VER: '1.90'
+          OUTDIR_SUF: '-1.90.0'
+          PARLEVEL: '2'
+          CC: gcc
+        run: |
+          set -euo pipefail
+          timeout --signal=TERM --kill-after=10s 15m bin/minicargo \
+            -L output-1.90.0 -o output-compiler-bootstrap \
+            ../bootstrap/mrustc-gcc-smoke > "$RUNNER_TEMP/mrustc-small-smoke.log" 2>&1
+          # The compiler-ir library alone emits a 65+ MB file. This
+          # source-owned public executable smoke emits a much smaller C unit
+          # without compiling the unrelated optimizer, backends, or driver.
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          from pathlib import Path
+          units=[p.stat().st_size for p in Path("output-compiler-bootstrap").rglob("*.c") if p.is_file() and p.stat().st_size]
+          assert len(units) >= 2, "expected library C plus executable C"
+          print("Generated-C unit count:", len(units))
+          print("Smallest generated-C bytes:", min(units))
+          assert min(units) < 1024*1024, "missing <1MiB executable seed"
+          PY
+
+
+
+      - name: Expand safe diagnostic classification
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path("bootstrap/probe-mrustc-cranelift-reference.py")
+          s=p.read_text()
+          anchor='        codes = sorted('
+          pos=s.index(anchor)
+          import textwrap
+          extra = textwrap.dedent("""
+              for line in msg.splitlines():
+                  if not re.search(r"unsupported|not implemented|error|failed", line, re.I):
+                      continue
+                  vocabulary = set("unsupported not implemented error failed atomic atomics load store exchange compare fetch add sub and or xor fence ordering relaxed acquire release seq_cst statement expression auto type alignment aligned int128 aggregate struct union initializer tls thread local function pointer variadic varargs cast conversion builtin instruction lowering operation opcode bitfield global constant integer floating vector signed unsigned size layout call return parameter argument".split())
+                  words = re.findall(r"[A-Za-z_][A-Za-z_0-9]*", line.lower())
+                  safe = [w if w in vocabulary else "_" for w in words]
+                  print("DIAG_SHAPE="+" ".join(safe[:40]), flush=True)
+                  break
+          """)
+          s=s[:pos]+textwrap.indent(extra,"        ")+s[pos:]
+          p.write_text(s)
+          PY
+
+      - name: Build and probe Mini-C Cranelift reference
+        id: minic-clif
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.99.1 --profile minimal > "$RUNNER_TEMP/clif-rust.log" 2>&1
+          set +e
+          cargo +1.99.1 build --release --manifest-path mini-c-compat/Cargo.toml -p mini-c-cranelift --no-default-features > "$RUNNER_TEMP/minic-clif-build.log" 2>&1
+          rc=$?
+          set -e
+          echo "MINIC_CLIF_BUILD_EXIT=$rc"
+          if (( rc != 0 )); then
+            grep -oE 'error\[E[0-9]{4}\]' "$RUNNER_TEMP/minic-clif-build.log" | sort -u || true
+            exit "$rc"
+          fi
+          python3 bootstrap/probe-mrustc-cranelift-reference.py minic "$PWD/mini-c-compat/target/release/mini-c-cranelift" "$PWD/mrustc/output-compiler-bootstrap"
+
+
+      - name: Checkout Mini-C type-only qualifier candidate independently of compiler pin
+        uses: actions/checkout@v4
+        with:
+          repository: bingordo/mini-c
+          ref: 2fc0bd4a399d065c6ac64aca5a1e1eec85d43d7f
+          path: mini-c-current
+          persist-credentials: false
+
+      - name: Compare current Mini-C parser and Cranelift against real C and public headers
+        id: minic-current
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.99.1 build --release --manifest-path mini-c-current/Cargo.toml -p mini-c-cranelift -p mini-c --no-default-features > "$RUNNER_TEMP/minic-current-build.log" 2>&1 || {
+            echo "MINIC_CURRENT_BUILD_EXIT=1"
+            grep -oE 'error\[E[0-9]{4}\]' "$RUNNER_TEMP/minic-current-build.log" | sort -u || true
+            exit 1
+          }
+          echo "MINIC_CURRENT_BUILD_EXIT=0"
+          # Public GCC header only: identify the exact atomic typedef at the first semantic rejection.
+          printf '#include <stdatomic.h>\n' > "$RUNNER_TEMP/public-atomic.c"
+          gcc -std=gnu11 -E -P -x c "$RUNNER_TEMP/public-atomic.c" > "$RUNNER_TEMP/public-atomic.i"
+          grep -nE 'typedef.*_Atomic|_Atomic.*atomic_' "$RUNNER_TEMP/public-atomic.i" | head -n 60
+          python3 - <<'PY'
+          import subprocess,tempfile
+          from pathlib import Path
+          driver=Path("mini-c-current/target/release/mini-c-cranelift").resolve()
+          cases={
+              "stddef":"#include <stddef.h>\nint test(void){return 42;}\n",
+              "stdint":"#include <stdint.h>\nint test(void){return 42;}\n",
+              "stdatomic":"#include <stdatomic.h>\nint test(void){return 42;}\n",
+              "stdlib":"#include <stdlib.h>\nint test(void){return 42;}\n",
+              "gnu_tls_decl":"#include <setjmp.h>\nextern __thread jmp_buf *panic_target;\nextern __thread void *panic_value;\nint test(void){return 42;}\n",
+              "c11_tls_decl":"extern _Thread_local int counter;\nint test(void){return 42;}\n",
+              "gnu_tls_access":"__thread int counter=7;\nint test(void){return ++counter;}\n",
+              **{name.replace("/","_").replace(".","_"):"#include <"+name+">\nint test(void){return 42;}\n" for name in ("stdio.h","string.h","stdbool.h","assert.h","limits.h","errno.h","setjmp.h","math.h","unistd.h","time.h","stdarg.h","sys/types.h","sys/stat.h")},
+              "aligned_member":"struct X { char a; long b __attribute__((__aligned__(16))); };\nint test(void){return sizeof(struct X)==32;}\n",
+              "alignof_member":"struct X { char a; long b __attribute__((__aligned__(__alignof__(long)))); };\nint test(void){return sizeof(struct X)==16;}\n",
+          }
+          with tempfile.TemporaryDirectory() as d:
+              for name,source in cases.items():
+                  p=Path(d)/"probe.c"; p.write_text(source)
+                  out=Path(d)/"probe.o";out.unlink(missing_ok=True)
+                  r=subprocess.run([str(driver),"-std=gnu11","--cpp=cc","--emit-obj",str(out),str(p)],capture_output=True,text=True,timeout=60)
+                  print(f"PUBLIC_CURRENT_{name.upper()}_EXIT={r.returncode}",flush=True)
+                  # Public, synthetic inputs only; no private C diagnostics.
+                  for line in r.stderr.splitlines()[:3]:
+                      print(f"PUBLIC_CURRENT_{name.upper()}_DIAG={line[:300]}",flush=True)
+          PY
+          printf 'int f(int x) { return __extension__ ({ __auto_type y = (x); y; }); }\n' > "$RUNNER_TEMP/statement-expression.c"
+          "$PWD/mini-c-current/target/release/mini-c-cranelift" -std=gnu11 --cpp=cc --emit-obj "$RUNNER_TEMP/statement-expression.o" "$RUNNER_TEMP/statement-expression.c" || true
+          python3 bootstrap/probe-mrustc-cranelift-reference.py minic "$PWD/mini-c-current/target/release/mini-c-cranelift" "$PWD/mrustc/output-compiler-bootstrap" -std=gnu11
+
+      - name: Checkout exact EDG callable source
+        uses: actions/checkout@v4
+        with:
+          repository: bingundu/edgcpp
+          ref: b195677be8b9b56c8337afad6be8064d21a54082
+          path: edgcpp
+          persist-credentials: false
+
+      - name: Resolve EDG bridge pin
+        id: edg-pin
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import tomllib
+          with open("compiler/tools/edg-driver/Cargo.toml","rb") as f:
+              print("sha="+tomllib.load(f)["dependencies"]["edgcpp"]["rev"])
+          PY
+
+      - name: Checkout exact EDG bridge
+        uses: actions/checkout@v4
+        with:
+          repository: bingordo/edgcpp-rust
+          ref: ${{ steps.edg-pin.outputs.sha }}
+          path: edgcpp-rust
+          persist-credentials: false
+
+      - name: Build and probe EDG Cranelift reference
+        id: edg-clif
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +e
+          timeout --signal=TERM --kill-after=20s 35m docker run --rm --entrypoint /bin/bash \
+            -v "$PWD:/workspace" -v "$RUNNER_TEMP:/audit-tmp" \
+            ghcr.io/edgcpp/ci-runner@sha256:14b3948c2ce12cfa5472e5a6c468393d15426f3a67685cc35d830ea5db2acdf8 \
+            -euo pipefail /workspace/bootstrap/run-mrustc-edg-cranelift.sh > "$RUNNER_TEMP/edg-clif.log" 2>&1
+          rc=$?
+          set -e
+          echo "EDG_CLIF_PROBE_EXIT=$rc"
+          grep -E "^DIAG_SHAPE=[a-z0-9_ ]+$" "$RUNNER_TEMP/edg-clif.log" || true
+          for tag in "dubious ownership" "commit=" "checksum" "CMake Error" "failed to download" "failed to select" "failed to compile" "Permission denied"; do
+            if grep -Fq "$tag" "$RUNNER_TEMP/edg-clif.log"; then echo "EDG_STAGE_TAG=$tag"; fi
+          done
+          grep -E '^CLIF_MODE=edg SAMPLE=[01] BYTES=[0-9]+ GCC_EXIT=-?[0-9]+ CLIF_EXIT=-?[0-9]+ ELF=[01] SECONDS=[0-9.]+$|^CLIF_DIAG_IDS=([PLST][0-9]{4}(,|$))*$|^CLIF_DIAG_CATEGORIES=([a-z]+(,|$))*$' "$RUNNER_TEMP/edg-clif.log" || true
+          grep -oE 'error\[E[0-9]{4}\]' "$RUNNER_TEMP/edg-clif.log" | sort -u || true
+          grep -E '^DIAG_TAG=(stdatomic|stddef|stdint|stdlib|atomic_type|gnu_attribute|unsupported_type|unsupported_builtin|unsupported_declaration|unsupported_argument|unsupported_parameter|unsupported_global|unsupported_record|unsupported_op|unknown_type)$' "$RUNNER_TEMP/edg-clif.log" || true
           exit "$rc"
+
+      - name: Require both reference probe outcomes
+        if: always()
+        run: |
+          echo "Mini-C Cranelift: ${{ steps.minic-clif.outcome }}"
+          echo "EDG Cranelift: ${{ steps.edg-clif.outcome }}"
+          test "${{ steps.minic-clif.outcome }}" = success
+          test "${{ steps.edg-clif.outcome }}" = success
+          test "${{ steps.minic-current.outcome }}" = success
+
+  native-minic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 145
+    steps:
+      - name: Checkout compiler-ci smoke fixtures
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Checkout compiler using existing read-only deploy key
+        uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          # Test the merged source-verified TypeId adapter (not the old mixed-global
+          # branch) without changing compiler production history.
+          # Manual dispatch can still select any explicit source_ref.
+          ref: ${{ inputs.source_ref || 'ebc05652da52d83e76c63596fb49a5e9698a2a07' }}
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+
+      - name: Checkout independently proven Rust-to-C input revision
+        uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: 7cd130e3a93ba2e4b1c4fa34dfc65b5e97271e7c
+          path: compiler-translation
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - name: Record independent translation and backend revisions
+        run: |
+          test "$(git -C compiler-translation rev-parse HEAD)" = 7cd130e3a93ba2e4b1c4fa34dfc65b5e97271e7c
+          echo "Translation source: $(git -C compiler-translation rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+          echo "Backend source: $(git -C compiler rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+          # The public smoke executable must use the same translation source.
+          sed -i 's|../../compiler/crates/ir|../../compiler-translation/crates/ir|' bootstrap/mrustc-gcc-smoke/Cargo.toml
+
+      - name: Resolve exact frontend source pins from checked-out compiler
+        id: frontend-pins
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          from pathlib import Path
+          import re
+          import tomllib
+
+          with Path("compiler/crates/driver/Cargo.toml").open("rb") as f:
+              driver = tomllib.load(f)["dependencies"]
+          with Path("compiler/tools/mini-c-driver/Cargo.toml").open("rb") as f:
+              mini = tomllib.load(f)["dependencies"]
+          # The Mini-C syntax/sema crates moved into a separate workspace.
+          # The main driver preprocessor may use a DIFFERENT pinned revision.
+          def pin(deps, crate, repo):
+              dep = deps[crate]
+              assert dep["git"] == f"ssh://git@github.com/bingordo/{repo}.git"
+              sha = dep["rev"]
+              assert re.fullmatch(r"[0-9a-f]{40}", sha), (crate, sha)
+              return sha
+          oberon = pin(driver, "oberon-front-ir", "oberon")
+          preprocessor = pin(driver, "mini-c-preprocess", "mini-c")
+          syntax = pin(mini, "mini-c-syntax", "mini-c")
+          sema = pin(mini, "mini-c-sema", "mini-c")
+          assert syntax == sema, "Mini-C syntax/sema must use one source revision"
+          assert driver["mini-c-preprocess"]["features"] == ["internal-rcc"]
+          print(f"oberon_sha={oberon}")
+          print(f"mini_c_frontend_sha={syntax}")
+          print(f"mini_c_preprocess_sha={preprocessor}")
+          PY
+
+      - name: Checkout pinned Oberon frontend source
+        uses: actions/checkout@v4
+        with:
+          repository: bingordo/oberon
+          ref: ${{ steps.frontend-pins.outputs.oberon_sha }}
+          path: oberon
+          persist-credentials: false
+
+      - name: Checkout pinned Mini-C frontend source
+        uses: actions/checkout@v4
+        with:
+          repository: bingordo/mini-c
+          ref: ${{ steps.frontend-pins.outputs.mini_c_preprocess_sha }}
+          path: mini-c
+          persist-credentials: false
+      - name: Checkout exact manifest-pinned Mini-C frontend
+        uses: actions/checkout@v4
+        with:
+          repository: bingordo/mini-c
+          ref: ${{ steps.frontend-pins.outputs.mini_c_frontend_sha }}
+          path: mini-c-compat
+          persist-credentials: false
+      - name: Checkout pinned mrustc
+        uses: actions/checkout@v4
+        with:
+          repository: thepowersgang/mrustc
+          ref: bd11a1a17d3f548e90c710dc247785073fdc8d28
+          path: mrustc
+          persist-credentials: false
+
+      - name: Identify mrustc cache revision
+        id: mrustc-revision
+        shell: bash
+        run: echo "sha=$(git -C mrustc rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Apply temporary mrustc proc-macro hygiene compatibility patch
+        shell: bash
+        working-directory: mrustc
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("src/ident.cpp")
+          text = path.read_text()
+          old = """bool Ident::Hygiene::is_visible(const Hygiene& src) const
+          {
+              // HACK: Disable hygiene for now
+              //return true;
+          """
+          new = """bool Ident::Hygiene::is_visible(const Hygiene& src) const
+          {
+              // TEMPORARY BOOTSTRAP WORKAROUND: the pinned proc-macro bridge
+              // drops identifier hygiene when serializing TokenTree::Ident.
+              // Accept all contexts for this isolated bootstrap experiment.
+              return true;
+          """
+          if old not in text:
+              raise SystemExit("mrustc hygiene patch anchor changed")
+          path.write_text(text.replace(old, new, 1))
+          PY
+          grep -A5 -F 'bool Ident::Hygiene::is_visible' src/ident.cpp
+
+
+      - name: Restore prebuilt mrustc and Rust 1.90 libraries
+        id: mrustc-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            mrustc/bin
+            mrustc/output-1.90.0
+          key: mrustc-bootstrap-hygiene-v2-${{ runner.os }}-ubuntu2404-rust190-${{ steps.mrustc-revision.outputs.sha }}
+          restore-keys: |
+            mrustc-bootstrap-v1-${{ runner.os }}-ubuntu2404-rust190-${{ steps.mrustc-revision.outputs.sha }}
+
+      - name: Install mrustc build dependencies when the toolchain needs building
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ steps.mrustc-cache.outputs.cache-hit }}" == "true" ]] &&
+             [[ -x mrustc/bin/mrustc ]] &&
+             [[ -x mrustc/bin/minicargo ]] &&
+             [[ -f mrustc/output-1.90.0/libcore.rlib ]]; then
+            echo "Cached mrustc is complete; skipping apt install." >> "$GITHUB_STEP_SUMMARY"
+          else
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends build-essential zlib1g-dev pkg-config cmake curl python3 libssl-dev
+          fi
+          # GCC and Cargo are required even when mrustc itself came from cache.
+          command -v gcc
+          command -v cargo
+          command -v python3
+
+      - name: Record reproducibility inputs and target crates
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Compiler SHA: $(git -C compiler rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+          echo "mrustc SHA: $(git -C mrustc rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+          echo "Host: $(uname -m) / $(lsb_release -rs)" >> "$GITHUB_STEP_SUMMARY"
+          echo "Rust crate editions:" >> "$GITHUB_STEP_SUMMARY"
+          grep -Rh '^edition[[:space:]]*=' compiler/crates/*/Cargo.toml | sort | uniq -c >> "$GITHUB_STEP_SUMMARY"
+          echo "First target: compiler-ir (no frontend dependency); then compiler-opt, backend, driver." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build mrustc and matching Rust 1.90 libraries
+        id: toolchain
+        shell: bash
+        working-directory: mrustc
+        env:
+          RUSTC_VERSION: '1.90.0'
+          MRUSTC_TARGET_VER: '1.90'
+          OUTDIR_SUF: '-1.90.0'
+          PARLEVEL: '2'
+        run: |
+          set -euo pipefail
+          if [[ -f output-1.90.0/libcore.rlib ]] && \
+             [[ -f output-1.90.0/libproc_macro.rlib ]] && \
+             [[ -x bin/minicargo ]]; then
+            # Reuse the compatible Rust 1.90 libraries from the v1 cache,
+            # but rebuild the C++ mrustc executable with the hygiene patch.
+            echo "Reusing prebuilt Rust 1.90 libraries; rebuilding patched mrustc only" >> "$GITHUB_STEP_SUMMARY"
+            timeout --signal=TERM --kill-after=10s 20m make -j2
+          else
+            # No compatible library cache: perform a full toolchain build.
+            timeout --signal=TERM --kill-after=10s 20m make -j2
+            timeout --signal=TERM --kill-after=10s 10m make RUSTCSRC
+            timeout --signal=TERM --kill-after=10s 55m make -f minicargo.mk LIBS
+          fi
+          test -x bin/mrustc
+          test -x bin/minicargo
+          test -f output-1.90.0/libcore.rlib
+          test -f output-1.90.0/libproc_macro.rlib
+
+      - name: Cache validated mrustc toolchain
+        if: success() && steps.mrustc-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            mrustc/bin
+            mrustc/output-1.90.0
+          key: mrustc-bootstrap-hygiene-v2-${{ runner.os }}-ubuntu2404-rust190-${{ steps.mrustc-revision.outputs.sha }}
+
+      - name: Snapshot C files before translation
+        shell: bash
+        run: |
+          find mrustc -type f -name '*.c' -printf '%P\n' | LC_ALL=C sort > "$RUNNER_TEMP/mrustc-c-before.txt"
+
+      - name: Attempt compiler-ir Rust-to-C emission
+        id: translate
+        shell: bash
+        working-directory: mrustc
+        env:
+          RUSTC_VERSION: '1.90.0'
+          MRUSTC_TARGET_VER: '1.90'
+          OUTDIR_SUF: '-1.90.0'
+          PARLEVEL: '2'
+          CC: gcc
+        run: |
+          set -euo pipefail
+          # This is deliberately a bounded first-crate feasibility probe, not
+          # an assertion that the full Cargo workspace is supported.
+          set +e
+          # minicargo's positional argument is the crate DIRECTORY, not Cargo.toml.
+          # Share one fresh per-run directory across all compiler crate probes.
+          # minicargo can now reuse compiler-ir and other completed dependencies.
+          # Do not persist private generated C/rlibs in public Actions caches.
+          timeout --signal=TERM --kill-after=10s 20m bin/minicargo \
+            -L output-1.90.0 -o output-compiler-bootstrap \
+            ../compiler-translation/crates/ir > "$RUNNER_TEMP/mrustc-probe.log" 2>&1
+          rc=$?
+          set -e
+          echo "mrustc/minicargo exit code: $rc" >> "$GITHUB_STEP_SUMMARY"
+          find . -type f -name '*.c' -printf '%P\n' | LC_ALL=C sort > "$RUNNER_TEMP/mrustc-c-after.txt"
+          # Before-snapshot is relative to mrustc/; after-snapshot is also
+          # relative to mrustc/, avoiding false differences from prefix changes.
+          comm -13 "$RUNNER_TEMP/mrustc-c-before.txt" "$RUNNER_TEMP/mrustc-c-after.txt" > "$RUNNER_TEMP/mrustc-c-new.txt"
+          echo "New C files from attempted translation: $(wc -l < "$RUNNER_TEMP/mrustc-c-new.txt")" >> "$GITHUB_STEP_SUMMARY"
+          echo "All C files (includes prebuilt Rust stdlib): $(wc -l < "$RUNNER_TEMP/mrustc-c-after.txt")" >> "$GITHUB_STEP_SUMMARY"
+          # Do not print private compiler source or raw diagnostics into public CI.
+          python3 - "$RUNNER_TEMP/mrustc-probe.log" "$GITHUB_STEP_SUMMARY" <<'PY'
+          import pathlib, re, sys
+          log = pathlib.Path(sys.argv[1]).read_text(errors="replace")
+          categories = {
+              "manifest or dependency resolution": r"failed to (load|parse|select|resolve)|dependency|manifest",
+              "missing files or paths": r"No such file|not found|cannot open",
+              "unsupported Rust feature": r"unsupported|not implemented|unimplemented|TODO",
+              "type or parsing error": r"parse error|type error|error:|ERROR:",
+              "compiler crash": r"SIGSEGV|segmentation fault|panic|assertion failed",
+              "GCC diagnostic": r"gcc: error|fatal error:|compilation terminated",
+          }
+          print("Diagnostic categories (counts; non-exclusive):", file=open(sys.argv[2], "a"))
+          with open(sys.argv[2], "a") as out:
+              for name, pattern in categories.items():
+                  print(f"- {name}: {len(re.findall(pattern, log, re.I))}", file=out)
+          PY
+          echo "Target translation must succeed before GCC syntax and object tests run." >> "$GITHUB_STEP_SUMMARY"
+          if (( rc != 0 )); then
+            # Only show a bounded, non-source-bearing summary here. Private
+            # diagnostics remain in the runner temp log.
+            echo "minicargo failed; inspect diagnostic categories above." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "probe_exit=$rc" >> "$GITHUB_OUTPUT"
+          # A nonzero exit is a real failed acceptance gate, not a green probe.
+          exit "$rc"
+
+      - name: Generate small real mrustc compiler-ir executable C as reduction seed
+        if: always() && steps.translate.outcome == 'success'
+        shell: bash
+        working-directory: mrustc
+        env:
+          RUSTC_VERSION: '1.90.0'
+          MRUSTC_TARGET_VER: '1.90'
+          OUTDIR_SUF: '-1.90.0'
+          PARLEVEL: '2'
+          CC: gcc
+        run: |
+          set -euo pipefail
+          timeout --signal=TERM --kill-after=10s 15m bin/minicargo \
+            -L output-1.90.0 -o output-compiler-bootstrap \
+            ../bootstrap/mrustc-gcc-smoke > "$RUNNER_TEMP/mrustc-small-smoke.log" 2>&1
+          # The compiler-ir library alone emits a 65+ MB file. This
+          # source-owned public executable smoke emits a much smaller C unit
+          # without compiling the unrelated optimizer, backends, or driver.
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          from pathlib import Path
+          units=[p.stat().st_size for p in Path("output-compiler-bootstrap").rglob("*.c") if p.is_file() and p.stat().st_size]
+          assert len(units) >= 2, "expected library C plus executable C"
+          print("Generated-C unit count:", len(units))
+          print("Smallest generated-C bytes:", min(units))
+          assert min(units) < 1024*1024, "missing <1MiB executable seed"
+          PY
+
+
+      - name: Build production Mini-C TypeId driver
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Resolve exact syntax/sema checkout locally without changing production manifests.
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          p=Path("compiler/tools/mini-c-driver/Cargo.toml")
+          s=p.read_text()
+          for name,crate in [("mini-c-syntax","syntax"),("mini-c-sema","sema")]:
+              pattern=rf'(?m)^{name} = \{{[^\n]+\}}$'
+              path=(Path("mini-c-compat/crates")/crate).resolve()
+              assert (path/"Cargo.toml").is_file()
+              s,n=re.subn(pattern,f'{name} = {{ path = "{path}" }}',s)
+              assert n==1
+          p.write_text(s)
+          PY
+          set +e
+          cargo build --release --manifest-path compiler/tools/mini-c-driver/Cargo.toml > "$RUNNER_TEMP/minic-build.log" 2>&1
+          rc=$?
+          set -e
+          echo "MINIC_BUILD_EXIT=$rc"
+          if (( rc != 0 )); then
+            python3 - "$RUNNER_TEMP/minic-build.log" <<'PY'
+          import re,sys
+          from pathlib import Path
+          s=Path(sys.argv[1]).read_text(errors="replace")
+          for code in sorted(set(re.findall(r'error\[(E[0-9]{4})\]',s))):print("MINIC_RUST_ERROR="+code)
+          # Build failures refer to compiler sources, not generated C.
+          for line in s.splitlines():
+              if re.match(r'^error\[E[0-9]{4}\]:|^\s*--> (?:crates|src|tools)/',line):
+                  print("MINIC_BUILD_DIAG="+line[:240])
+          PY
+          fi
+          exit "$rc"
+
+      # Full adapter and GCC ELF/GAS differential run independently in #2459.
+      - name: Build independent Cranelift reference on the identical frontend
+        id: clif_build
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --manifest-path mini-c-compat/Cargo.toml -p mini-c-cranelift --no-default-features
+
+      - name: Build standalone Mini-C checker for stage isolation
+        shell: bash
+        run: cargo build --release --manifest-path mini-c-compat/Cargo.toml -p mini-c --no-default-features
+
+      # Reuse the exact candidate and release build; do not regenerate C for
+      # each public regression. Keep this result independent of replay.
+      - name: Focused public atomic and aggregate member regressions
+        id: focused
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --release --manifest-path mini-c-compat/Cargo.toml -p mini-c-sema --lib
+          cargo test --release --manifest-path compiler/tools/mini-c-driver/Cargo.toml --lib pointer_width_integer_initializers_share_data_relocations
+          cargo test --release --manifest-path compiler/tools/mini-c-driver/Cargo.toml --test gnu_atomic_address
+
+      - name: Attempt real generated C with production Mini-C and independent GCC
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os,re,subprocess,tempfile
+          from pathlib import Path
+          root=Path("mrustc/output-compiler-bootstrap").resolve()
+          driver=Path("compiler/tools/mini-c-driver/target/release/compiler-mini-c").resolve()
+          assert driver.is_file()
+          clif=Path("mini-c-compat/target/release/mini-c-cranelift").resolve()
+          checker=Path("mini-c-compat/target/release/mini-c").resolve()
+          assert checker.is_file()
+          units=sorted((p for p in root.rglob("*.c") if p.is_file() and p.stat().st_size),key=lambda p:p.stat().st_size)
+          assert units
+          def attempt(cmd, log, seconds):
+              with log.open("wb") as f:
+                  try:return subprocess.run(cmd,stdout=f,stderr=subprocess.STDOUT,timeout=seconds).returncode
+                  except subprocess.TimeoutExpired:return 124
+          with tempfile.TemporaryDirectory() as d:
+              tmp=Path(d)
+              # Small actual executable seed first; also try the largest generated library.
+              selected=list(dict.fromkeys([units[0],units[-1]]))
+              failures=0
+              for i,src in enumerate(selected):
+                  print(f"MINIC_SAMPLE={i} BYTES={src.stat().st_size}",flush=True)
+                  gcc=attempt(["gcc","-std=gnu11","-fsyntax-only",str(src)],tmp/"gcc.log",180)
+                  out=tmp/f"native{i}.o"
+                  rc=attempt([str(driver),str(src),"--emit","obj","-o",str(out)],tmp/"native.log",300)
+                  # Separate frontend acceptance from either backend. Start
+                  # with the small seed; the large unit needs independent
+                  # memory/resource investigation rather than another long pass.
+                  checked_msg=""
+                  if i==0:
+                      checked_rc=attempt([str(checker),"check","--cpp=cc","-std=gnu11","--max-errors=8",str(src)],tmp/"checked.log",180)
+                      checked_msg=(tmp/"checked.log").read_text(errors="replace")
+                      checked_ids=sorted(set(re.findall(r'\b[PLST][0-9]{4}\b',checked_msg)))
+                      print(f"CHECKER_SAMPLE={i} EXIT={checked_rc} DIAG_IDS="+",".join(checked_ids),flush=True)
+                  cmsg=""
+                  # Compare the reference backend using the very same generated input.
+                  if clif.is_file():
+                      clif_out=tmp/f"clif{i}.o"
+                      crc=attempt([str(clif),"-std=gnu11","--cpp=cc","--emit-obj",str(clif_out),str(src)],tmp/"clif.log",300)
+                      cmsg=(tmp/"clif.log").read_text(errors="replace")
+                      ccodes=sorted(set(re.findall(r'\b[PLST][0-9]{4}\b',cmsg)))
+                      print(f"CLIF_SAMPLE={i} EXIT={crc} ELF={int(clif_out.is_file() and clif_out.open('rb').read(4)==bytes([127,69,76,70]))} DIAG_IDS="+",".join(ccodes),flush=True)
+                      if i==0 and crc!=0:
+                          # Reparse GCC-preprocessed input; only public syntax
+                          # tokens, never source text, paths, or identifiers.
+                          pre=tmp/"private-preprocessed.c"
+                          with pre.open("wb") as dst, (tmp/"cpp.log").open("wb") as err:
+                              pp=subprocess.run(["gcc","-std=gnu11","-E","-P",str(src)],stdout=dst,stderr=err,timeout=180)
+                          if pp.returncode==0:
+                              replay=attempt([str(clif),"-std=gnu11","--cpp=none","--emit-obj",str(tmp/"replay.o"),str(pre)],tmp/"replay.log",180)
+                              raw=(tmp/"replay.log").read_text(errors="replace")
+                              m=re.search(r":(\d+):(\d+): error\[(S[0-9]{4})\]",raw)
+                              print("CLIF_RAW_EXIT="+str(replay)+" LOCATED="+str(int(m is not None)),flush=True)
+                              vocab=set("int long short signed unsigned char void float double struct union enum const volatile extern static typedef inline __attribute__ __attribute __extension__ __auto_type __typeof__ typeof __thread _Thread_local __asm__ __asm asm __aligned__ aligned __inline __inline__ _Noreturn __attribute __declspec __typeof __typeof__ __const __const__ __volatile __volatile__ __signed__ __signed __restrict__ __restrict _Float16 _Float32 _Float32x _Float64 _Float64x _Float128 __int128_t __uint128_t __builtin_offsetof __builtin_types_compatible_p __builtin_expect __builtin_unreachable __builtin_va_arg __builtin_va_start __builtin_va_end __builtin_va_copy __label__ __real__ __imag__ __complex__ _Complex _Generic __vector __vector__ __auto_type __alignof __alignof__ __builtin_va_list __int128 __float128 _Atomic _Alignas _Alignof __restrict __restrict__ if else for while return goto case default switch break continue".split())|set("(){}[];,=*&:+-/%<>!~?")
+                              expected=re.search(r"expected '([^'\n]*)', found '([^'\n]*)'",raw)
+                              if expected:
+                                  found=expected[2]
+                                  def token_class(s):
+                                      if s in vocab: return s
+                                      if re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*",s):
+                                          return "reserved-identifier" if s.startswith("__") else "identifier"
+                                      if s.startswith('"'): return "string"
+                                      if s.startswith("'"): return "character"
+                                      if s[:1].isdigit(): return "number"
+                                      return "other"
+                                  print("CLIF_EXPECTED="+token_class(expected[1])+" FOUND="+token_class(found),flush=True)
+                                  # Permit an exact spelling only if independently
+                                  # found in public GCC/system headers or mrustc's
+                                  # public code generator. Never emit private names.
+                                  if token_class(found)=="reserved-identifier":
+                                      public_paths=[Path("/usr/include"),Path("mrustc/src/trans/codegen_c.cpp")]
+                                      gcc_headers=subprocess.check_output(["gcc","-print-file-name=include"],text=True).strip()
+                                      public_paths.append(Path(gcc_headers))
+                                      for public_path in public_paths:
+                                          check=subprocess.run(["grep","-r","-l","-F","-w","--",found,str(public_path)],
+                                                               stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=25)
+                                          if check.returncode==0:
+                                              print("CLIF_PUBLIC_TOKEN="+found,flush=True)
+                                              break
+
+                              if m:
+                                  import itertools
+                                  ln,col=map(int,m.groups()[:2])
+                                  with pre.open(errors="replace") as f:
+                                      row=next(itertools.islice(f,ln-1,ln),"")
+                                  ts=list(re.finditer(r"[A-Za-z_][A-Za-z_0-9]*|[0-9]+|[^\s]",row))
+                                  k=next((j for j,t in enumerate(ts) if t.end()>=col),None)
+                                  if k is not None:
+                                      print("CLIF_TOKEN_SEQUENCE="+",".join(token_class(t.group()) if expected else (t.group() if t.group() in vocab else "other") for t in ts[max(0,k-4):k+6]),flush=True)
+                  # Only compiler-owned diagnostic IDs and fixed categories leave the runner.
+                  msg=(tmp/"native.log").read_text(errors="replace").split("\nusage:",1)[0]
+                  # A real fallthrough rejection must be distinguished from a
+                  # source-level non-returning call. Only emit fixed keywords
+                  # and numeric counts, never the private function name/body.
+                  missing=re.search(r"non-main function '([^']+)' might fall through",msg)
+                  if missing:
+                      generated=src.read_text(errors="replace")
+                      name=re.escape(missing.group(1))
+                      decls=re.finditer(r"\b"+name+r"\s*\([^;{}]*\)\s*\{",generated)
+                      for decl in decls:
+                          start=decl.end()
+                          # Skip comments and strings when counting braces.
+                          tokens=re.finditer(r'/\*[\s\S]*?\*/|//[^\n]*|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[{}]',generated[start:])
+                          depth=1
+                          for token in tokens:
+                              if token.group()=="{": depth+=1
+                              elif token.group()=="}":
+                                  depth-=1
+                                  if depth==0:
+                                      body=generated[start:start+token.start()]
+                                      print("NATIVE_FALLTHROUGH_BODY_BYTES="+str(len(body)),flush=True)
+                                      for key,pattern in {
+                                          "return":r"\breturn\b",
+                                          "abort":r"\babort\s*\(",
+                                          "exit":r"\b(?:exit|_Exit|_exit)\s*\(",
+                                          "builtin_unreachable":r"\b__builtin_unreachable\s*\(",
+                                          "builtin_trap":r"\b__builtin_trap\s*\(",
+                                          "switch":r"\bswitch\s*\(",
+                                          "default":r"\bdefault\s*:",
+                                          "goto":r"\bgoto\b",
+                                          "loop":r"\b(?:while|for)\s*\(",
+                                      }.items():
+                                          print("NATIVE_FALLTHROUGH_"+key.upper()+"="+str(len(re.findall(pattern,body))),flush=True)
+                                      break
+                          if depth==0:break
+
+                  builtin=re.search(r"unsupported compiler builtin ([A-Za-z_][A-Za-z_0-9]*)",msg)
+                  if builtin:
+                      public={"__atomic_load","__atomic_store","__atomic_exchange","__atomic_compare_exchange","__atomic_load_n","__atomic_store_n","__atomic_exchange_n","__atomic_compare_exchange_n","__atomic_fetch_add","__atomic_fetch_sub","__atomic_fetch_and","__atomic_fetch_or","__atomic_fetch_xor","__atomic_is_lock_free","__atomic_always_lock_free","__atomic_test_and_set","__atomic_clear","__atomic_thread_fence","__atomic_signal_fence","__builtin_expect","__builtin_unreachable","__builtin_trap","__builtin_memcpy","__builtin_memset","__builtin_memmove","__builtin_add_overflow","__builtin_sub_overflow","__builtin_mul_overflow"}
+                      # Public GNU spellings not yet in the small historical list.
+                      public.update("__builtin_abort __builtin_alloca __builtin_alloca_with_align __builtin_assume_aligned __builtin_constant_p __builtin_object_size __builtin_dynamic_object_size __builtin_prefetch __builtin_bswap16 __builtin_bswap32 __builtin_bswap64 __builtin_clz __builtin_clzl __builtin_clzll __builtin_ctz __builtin_ctzl __builtin_ctzll __builtin_popcount __builtin_popcountl __builtin_popcountll __builtin_ffs __builtin_ffsl __builtin_ffsll __builtin_parity __builtin_parityl __builtin_parityll __builtin_memcmp __builtin_strlen __builtin_strcmp __builtin_memcpy_chk __builtin_memmove_chk __builtin_memset_chk __builtin_setjmp __builtin_longjmp __builtin_return_address __builtin_frame_address __builtin_va_start __builtin_va_end __builtin_va_copy __builtin_va_arg __builtin_types_compatible_p __builtin_choose_expr __builtin_offsetof __builtin_signbit __builtin_isfinite __builtin_isinf __builtin_isnan __builtin_nan __builtin_nanf __builtin_fabs __builtin_fabsf __builtin_copysign __builtin_copysignf __builtin_sqrt __builtin_sqrtf __builtin_fma __builtin_fmaf __builtin_add_overflow_p __builtin_sub_overflow_p __builtin_mul_overflow_p __builtin_sadd_overflow __builtin_saddl_overflow __builtin_saddll_overflow __builtin_uadd_overflow __builtin_uaddl_overflow __builtin_uaddll_overflow __builtin_ssub_overflow __builtin_ssubl_overflow __builtin_ssubll_overflow __builtin_usub_overflow __builtin_usubl_overflow __builtin_usubll_overflow __builtin_smul_overflow __builtin_smull_overflow __builtin_smulll_overflow __builtin_umul_overflow __builtin_umull_overflow __builtin_umulll_overflow __atomic_add_fetch __atomic_sub_fetch __atomic_and_fetch __atomic_or_fetch __atomic_xor_fetch __atomic_nand_fetch __atomic_fetch_nand __sync_bool_compare_and_swap __sync_val_compare_and_swap __sync_synchronize __sync_lock_test_and_set __sync_lock_release".split())
+                      name=builtin[1]
+                      # Never output an arbitrary private identifier. Verify
+                      # additional exact spellings against public inputs only.
+                      verified=name in public
+                      if not verified and re.fullmatch(r"(?:__builtin_|__atomic_|__sync_)[a-zA-Z0-9_]{1,100}",name):
+                          gcc_headers=Path(subprocess.check_output(["gcc","-print-file-name=include"],text=True).strip())
+                          for public_path in (Path("mrustc/src/trans/codegen_c.cpp"),gcc_headers,Path("/usr/include")):
+                              try:
+                                  check=subprocess.run(["grep","-r","-l","-F","-w","--",name,str(public_path)],
+                                                       stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=20)
+                                  if check.returncode==0:
+                                      verified=True
+                                      break
+                              except subprocess.TimeoutExpired:
+                                  pass
+                      print("NATIVE_UNSUPPORTED_BUILTIN="+(name if verified else "other"),flush=True)
+
+                  # Match diagnostic templates, not interpolated private
+                  # values. Include both frontend and backend sources and
+                  # report only immutable component/path IDs and line numbers.
+                  # Short fixed fragments (e.g. "unknown ...") are useful when
+                  # the previous long-literal matcher reports no site.
+                  import hashlib
+                  components={"syntax":Path("mini-c-compat/crates/syntax/src"),
+                              "sema":Path("mini-c-compat/crates/sema/src"),
+                              "cpp":Path("mini-c-compat/crates/preprocess/src"),
+                              "checker":Path("mini-c-compat/crates/cli/src"),
+                              "clif":Path("mini-c-compat/crates/cranelift/src"),
+                              "native":Path("compiler/tools/mini-c-driver/src"),
+                              "ir":Path("compiler/crates/ir/src"),
+                              "opt":Path("compiler/crates/opt/src"),
+                              "backend":Path("compiler/crates/backend/src"),
+                              "x86":Path("compiler/crates/backend-x86/src")}
+                  reports={"NATIVE":msg if rc else "",
+                           "CLIF":cmsg if clif.is_file() and crc else "",
+                           "CHECKER":checked_msg}
+                  for label, report in reports.items():
+                      m=re.search(r"layout bytes=(\d+) align=(\d+) depth=(\d+) records=(\d+) arrays=(\d+) pointers=(\d+) floats=(\d+) integers=(\d+) bitfields=(\d+) qualified=(\d+) other=(\d+)",report)
+                      if m:
+                          print(label+"_AGGREGATE_LAYOUT="+",".join(m.groups()),flush=True)
+                  hits={label:[] for label in reports}
+                  for component,directory in components.items():
+                      for path in directory.rglob("*.rs"):
+                          rel=str(path.relative_to(directory))
+                          fid=hashlib.sha256(rel.encode()).hexdigest()[:12]
+                          for line_no,line in enumerate(path.read_text(errors="replace").splitlines(),1):
+                              for lit in re.findall(r'"((?:\\.|[^"\\])*)"',line):
+                                  parts=re.split(r"\{[^{}]*\}",lit)
+                                  fixed=[p for p in parts if len(p.strip())>=4]
+                                  score=sum(len(p) for p in fixed)
+                                  if score<12 or not any(c.isalpha() for p in fixed for c in p):
+                                      continue
+                                  for label,report in reports.items():
+                                      if not report:continue
+                                      # Enforce ordering within one diagnostic line.
+                                      for row in report.splitlines()[:24]:
+                                          pos=0
+                                          for part in fixed:
+                                              at=row.find(part,pos)
+                                              if at<0:break
+                                              pos=at+len(part)
+                                          else:
+                                              hits[label].append((score,component,fid,line_no))
+                                              break
+                  for label,matches in hits.items():
+                      if not reports[label]:continue
+                      for score,component,fid,line_no in sorted(set(matches),reverse=True)[:12]:
+                          print(f"{label}_DIAGNOSTIC_SITE={component}:{fid}:{line_no} MATCH_LENGTH={score}",flush=True)
+                      print(f"{label}_MESSAGE_BYTES="+str(len(reports[label].encode())),flush=True)
+                      # Classify error envelopes without printing paths,
+                      # messages, source tokens or captured private text.
+                      for tag,pattern in {
+                          "coded":r"error\[[A-Z][0-9]{4}\]",
+                          "io":r"No such file or directory|Permission denied|os error",
+                          "resource":r"out of memory|allocat(?:ion|e)|stack overflow|too large|exceeds|killed",
+                          "panic":r"panicked|internal compiler error",
+                          "unknown_name":r"unknown (?:name|identifier|symbol|function|local|global)|undeclared",
+                          "conversion":r"convert|conversion|incompatible|mismatch",
+                          "linkage":r"linkage|redeclara|definition|duplicate",
+                          "lowering":r"lowering|not supported|unsupported|not implemented",
+                      }.items():
+                          if re.search(pattern,reports[label],re.I):
+                              print(f"{label}_ENVELOPE={tag}",flush=True)
+
+                  # Check public headers independently using the same native driver.
+                  # These contain no private source; only stable categories are reported.
+                  if i==0:
+                      for header in ("stddef.h","stdint.h","stdatomic.h","stdlib.h"):
+                          fixture=tmp/"public-header.c"
+                          fixture.write_text("#include <"+header+">\nint bootstrap_header_probe(void){return 42;}\n")
+                          result=attempt([str(driver),str(fixture),"--emit","obj","-o",str(tmp/"header.o")],tmp/"header.log",60)
+                          raw=(tmp/"header.log").read_text(errors="replace").split("\nusage:",1)[0]
+                          print("PUBLIC_HEADER="+header+" EXIT="+str(result)+" DIAG_IDS="+",".join(sorted(set(re.findall(r'\b[PLST][0-9]{4}\b',raw)))))
+                          # Only isolated public fixtures: their diagnostics may be printed.
+                          for line in raw.splitlines()[:3]:
+                              print("PUBLIC_HEADER_DIAG="+line[:300],flush=True)
+                      for label,source in (
+                          ("TLS_UNUSED_EXTERN", "extern __thread int value; int f(void){return 42;}"),
+                          ("TLS_DEFINED", "__thread int value=7; int f(void){return ++value;}"),
+                          ("TLS_REFERENCED_EXTERN", "extern __thread int value; int f(void){return ++value;}"),
+                          ("TLS_C11", "static _Thread_local int value; int f(void){return ++value;}"),
+                      ):
+                          fixture=tmp/"public-tls.c"
+                          fixture.write_text(source)
+                          result=attempt([str(driver),str(fixture),"--emit","obj","-o",str(tmp/"tls.o")],tmp/"tls.log",60)
+                          print("PUBLIC_"+label+"_EXIT="+str(result),flush=True)
+                          for line in (tmp/"tls.log").read_text(errors="replace").splitlines()[:3]:
+                              print("PUBLIC_TLS_DIAG="+line[:300],flush=True)
+                      fixture=tmp/"public-layout.c"
+                      fixture.write_text("typedef struct { long long a __attribute__((aligned(__alignof__(long long)))); long double b __attribute__((aligned(__alignof__(long double)))); } Max;\nunsigned long layout_size(void){return sizeof(Max);}\n")
+                      harness=tmp/"public-harness.c"
+                      harness.write_text("extern unsigned long layout_size(void); int main(void){return layout_size()!=32;}\n")
+                      for name,cmd in [("gcc",["gcc","-c",str(fixture),"-o",str(tmp/"layout.o")]),("native",[str(driver),str(fixture),"--emit","obj","-o",str(tmp/"layout.o")])]:
+                          (tmp/"layout.o").unlink(missing_ok=True)
+                          result=attempt(cmd,tmp/"layout.log",60)
+                          print("PUBLIC_LAYOUT_"+name.upper()+"_COMPILE_EXIT="+str(result),flush=True)
+                          if result==0:
+                              link=attempt(["gcc",str(harness),str(tmp/"layout.o"),"-o",str(tmp/"layout")],tmp/"layout-link.log",60)
+                              print("PUBLIC_LAYOUT_"+name.upper()+"_LINK_EXIT="+str(link),flush=True)
+                              if link==0:
+                                  print("PUBLIC_LAYOUT_"+name.upper()+"_EXEC_EXIT="+str(attempt([str(tmp/"layout")],tmp/"layout-exec.log",10)),flush=True)
+                          else:
+                              for line in (tmp/"layout.log").read_text(errors="replace").splitlines()[:3]:
+                                  print("PUBLIC_LAYOUT_DIAG="+line[:300],flush=True)
+                  # The native bridge's errors need not carry a parser ID.
+                  # Export only fixed public attribute names and diagnostic classes.
+                  attr=re.search(r"unsupported GNU symbol attribute '([^'\n]+)'",msg)
+                  if attr:
+                      public=set("aligned packed section used unused weak visibility alias constructor destructor always_inline noinline cold hot noreturn returns_twice malloc format nonnull leaf nothrow access alloc_size alloc_align transparent_union vector_size mode may_alias deprecated externally_visible retain fallthrough cleanup sentinel warning error tls_model".split())
+                      name=attr[1].strip("_")
+                      print("NATIVE_UNSUPPORTED_GNU_ATTR="+(name if name in public else "other"),flush=True)
+                  for tag,phrase in {
+                      "non_natural_alignment":"non-natural declarator alignment",
+                      "alignment_layout":"aligned declarator requires complete layout",
+                      "alignment_function":"function alignment requires backend support",
+                      "atomic_duplicate":"duplicate C11 _Atomic qualification",
+                      "atomic_object_layout":"C11 _Atomic requires supported scalar or one-byte aggregate layout",
+                      "atomic_incomplete_scalar":"C11 _Atomic requires complete scalar storage",
+                      "atomic_natural_alignment":"C11 _Atomic requires naturally aligned storage",
+                      "atomic_width_alignment":"unsupported C11 _Atomic width or alignment",
+                      "atomic_aggregate_use":"atomic aggregate storage or executable use requires backend support",
+                      "atomic_aggregate_member":"member access of atomic aggregate is unsupported",
+                      "atomic_cast":"C11 _Atomic type is unsupported in casts",
+                      "atomic_native_scalar":"C11 _Atomic source requires a native LP64 qualified scalar",
+                      "atomic_scalar_representation":"unsupported C11 atomic scalar representation",
+                      "atomic_native_alignment":"C11 _Atomic requires naturally aligned 1/2/4/8-byte storage",
+                      "atomic_pointer_target":"GNU atomics require a checked 64-bit pointer target",
+                      "atomic_bitwise":"atomic bitwise fetch requires an integer object",
+                      "atomic_width":"unsupported atomic scalar width",
+                      "atomic_builtin_layout":"atomic object requires a naturally aligned 8/16/32/64-bit scalar",
+                      "atomic_expected_pointer":"atomic compare-exchange expected pointer requires matching writable scalar type",
+                      "atomic_pointer_offset":"atomic pointer fetch requires integer byte offset",
+                      "atomic_weak":"atomic compare-exchange weak flag must be 0 or 1",
+                      "atomic_order_constant":"requires an integer constant expression",
+                      "atomic_effect_type":"effect-only GNU atomic builtin has non-void result",
+                      "atomic_compare_type":"atomic compare-exchange result must have C _Bool type",
+                      "annotation_size":"GNU annotated source too large",
+                      "annotation_count":"too many GNU annotations",
+                      "annotation_mixed":"mixed GNU advisory and symbol binding",
+                      "annotation_orphan":"GNU annotation not attached",
+                      "annotation_ambiguous":"ambiguous GNU annotation span",
+                      "tls_definition":"TLS address",
+                      "expected_type":"expected type",
+                      "statement_transfer":"checked statement expression unexpectedly terminated",
+                      "missing_return":"might fall through without returning",
+                      "frame_slot":"frame slot",
+                      "unsupported_storage":"unsupported local storage class",
+                  }.items():
+                      if phrase in msg:
+                          print("NATIVE_DETAIL="+tag,flush=True)
+                  # Inspect syntax mismatches from both drivers and the
+                  # checker, retaining only public tokens or coarse categories.
+                  def public_token(token):
+                      punctuation=set("(){}[];,:.*&+-/%<>!=~^|?")
+                      keywords=set("auto break case char const continue default do double else enum extern float for goto if inline int long register restrict return short signed sizeof static struct switch typedef union unsigned void volatile while _Atomic _Alignas _Alignof _Bool _Complex _Generic _Noreturn _Static_assert _Thread_local asm __asm __asm__ __attribute __attribute__ __extension__ __typeof__ __typeof __auto_type __int128 __alignof__ __label__".split())
+                      if token in punctuation or token in keywords or token in {"...","->","++","--","&&","||","<<",">>","==","!=","<=",">="}:
+                          return token
+                      if re.fullmatch(r"[0-9][A-Za-z_0-9.]*",token):return "number"
+                      if token.startswith('"'):return "string"
+                      if token.startswith("'"):return "character"
+                      if re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*",token):
+                          if token.startswith("__"):
+                              for public_path in (Path("mrustc/src/trans/codegen_c.cpp"),Path(subprocess.check_output(["gcc","-print-file-name=include"],text=True).strip()),Path("/usr/include")):
+                                  try:
+                                      check=subprocess.run(["grep","-r","-l","-F","-w","--",token,str(public_path)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
+                                      if check.returncode==0:return token
+                                  except subprocess.TimeoutExpired:pass
+                              return "reserved-identifier"
+                          return "identifier"
+                      return "other"
+                  for label,report in reports.items():
+                      # Emit only fixed checked AST variant and type names, never
+                      # the debug representation (which can contain private C).
+                      match=re.search(r"Mini-C TypeId lowering does not support\s+([A-Za-z][A-Za-z0-9_]*)",report)
+                      if match:
+                          allowed_kinds={"Literal","FloatLiteral","EnumConstant","Name","Convert","Load","ArrayDecay","Unary","Binary","Call","Assign","CompoundAssign","Update","Initializer","SparseInitializer","DeepInitializer","Member","BitFieldMember","CompoundLiteral","StaticCompoundLiteral","StatementExpression","BuiltinAtomic","BuiltinBitCount","BuiltinByteSwap","BuiltinCtz","BuiltinIsNan","BuiltinIsInfSign","StringLiteral","Comma","Conditional","CheckedExpr"}
+                          print(f"{label}_LOWERING_KIND="+(match[1] if match[1] in allowed_kinds else "other"),flush=True)
+                          types={"Void","Integer","Floating","Pointer","Struct","Union","Array","VariableArray","TagRef","Function","VariadicFunction","UnprototypedFunction","Qualified","Volatile","Atomic"}
+                          for ty in sorted(set(re.findall(r"\bty:\s*([A-Za-z][A-Za-z0-9_]*)",report))&types):
+                              print(f"{label}_LOWERING_TYPE={ty}",flush=True)
+                      for reason in ("not an integer constant expression", "signed integer overflow in constant expression", "integer constant expression divides by zero or overflows", "arithmetic requires an integer type", "shift count out of range in constant expression"):
+                          if "initializer is not a valid integer constant expression: "+reason in report:
+                              print(f"{label}_STATIC_INTEGER_REASON={reason}",flush=True)
+                      for category, diagnostic in (("zero","array bound must be positive: zero-length array"),
+                                                   ("negative","array bound must be positive: negative array bound")):
+                          if diagnostic in report:
+                              print(f"{label}_ARRAY_BOUND={category}",flush=True)
+                      for expected,found in list(dict.fromkeys(re.findall(r"expected '([^'\n]*)', found '([^'\n]*)'",report)))[:8]:
+                          print(f"{label}_SYNTAX_EXPECTED={public_token(expected)} FOUND={public_token(found)}",flush=True)
+                  if i==0 and checked_rc!=0:
+                      # Get exact token location using the checker, not the
+                      # Cranelift lowering path which can stop before parsing
+                      # the offending declaration. Raw source stays private.
+                      pre=tmp/"checker-preprocessed.c"
+                      with pre.open("wb") as dst,(tmp/"checker-cpp.log").open("wb") as err:
+                          pp=subprocess.run(["gcc","-std=gnu11","-E","-P",str(src)],stdout=dst,stderr=err,timeout=180)
+                      if pp.returncode==0:
+                          rr=attempt([str(checker),"check","--cpp=none","-std=gnu11","--max-errors=1",str(pre)],tmp/"checker-raw.log",180)
+                          raw=(tmp/"checker-raw.log").read_text(errors="replace")
+                          loc=re.search(r":(\d+):(\d+): error(?:\[([A-Z][0-9]{4})\])?:",raw)
+                          print(f"CHECKER_RAW_EXIT={rr} LOCATED={int(loc is not None)}",flush=True)
+                          if loc:
+                              import itertools
+                              ln,col=map(int,loc.groups()[:2])
+                              with pre.open(errors="replace") as f:
+                                  row=next(itertools.islice(f,ln-1,ln),"")
+                              tokens=list(re.finditer(r'"(?:\\.|[^"\\])*"|[A-Za-z_][A-Za-z_0-9]*|[0-9][A-Za-z_0-9.]*|[^\s]',row))
+                              k=next((j for j,t in enumerate(tokens) if t.end()>=col),None)
+                              if k is not None:
+                                  print("CHECKER_SYNTAX_CONTEXT="+",".join(public_token(t.group()) for t in tokens[max(0,k-3):k+4]),flush=True)
+                  # Emit only enumerated syntax tokens, never source identifiers or literals.
+                  allowed = {";",",","(",")","{","}","[","]","*","=","...",":","__attribute__","__aligned__","__alignof__","__extension__","__asm__","__typeof__","typeof","_Atomic","_Alignas","_Alignof","_Static_assert","__atomic_load_n","__atomic_store_n","__int128","__float128","__builtin_va_list","__restrict","__restrict__","volatile","const","struct","union","enum","typedef","inline","int","char","void","long","short","unsigned","signed","float","double"}
+                  m = re.search(r"expected '([^'\n]*)', found '([^'\n]*)'", msg)
+                  if m:
+                      print("TOKEN_EXPECTED="+(m[1] if m[1] in allowed else "other"),flush=True)
+                      print("TOKEN_FOUND="+(m[2] if m[2] in allowed else "other"),flush=True)
+                  elif "found end of input" in msg:
+                      print("TOKEN_FOUND=eof",flush=True)
+                  # Public header families and fixed diagnostic phrases only.
+                  for tag,pattern in {"stdatomic":r"\bstdatomic\.h\b","stddef":r"\bstddef\.h\b","stdint":r"\bstdint\.h\b","stdlib":r"\bstdlib\.h\b","atomic_type":r"atomic type|_Atomic","gnu_attribute":r"__attribute__|__aligned__","unsupported_type":r"unsupported (?:source |scalar |C )?type|type[^\n]{0,40}unsupported","unsupported_builtin":r"unsupported (?:compiler )?builtin","unsupported_declaration":r"unsupported declaration","unsupported_argument":r"unsupported (?:call )?argument","unsupported_parameter":r"unsupported (?:formal )?parameter","unsupported_global":r"unsupported global","unsupported_record":r"unsupported (?:record|aggregate)","unsupported_op":r"unsupported (?:operator|opcode|operation)","unknown_type":r"unknown type|unknown typedef"}.items():
+                      if re.search(pattern,msg,re.I):print("DIAG_TAG="+tag,flush=True)
+                  codes=sorted(set(re.findall(r'\b[PLST][0-9]{4}\b',msg)))
+                  cats={"preprocessor":r"preprocess", "atomic":r"atomic", "syntax":r"syntax|parse|unexpected token", "type":r"type|semantic", "unsupported":r"unsupported|not implemented", "abi":r"abi|calling convention", "panic":r"panicked|segmentation fault"}
+                  print(f"MINIC_SAMPLE={i} GCC_EXIT={gcc} NATIVE_EXIT={rc} ELF={int(out.is_file() and out.open('rb').read(4)==bytes([127,69,76,70]))}")
+                  print("MINIC_DIAG_IDS="+",".join(codes))
+                  print("MINIC_DIAG_CATEGORIES="+",".join(k for k,v in cats.items() if re.search(v,msg,re.I)))
+                  failures+=int(rc!=0 or not out.is_file() or gcc!=0)
+              raise SystemExit(int(failures!=0))
+          PY
+
+      - name: Enforce focused regression gate
+        if: always()
+        run: test "${{ steps.focused.outcome }}" = success
+
+  native-edg:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 145
+    steps:
+      - name: Checkout compiler-ci smoke fixtures
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Checkout existing Cranelift probe scripts
+        uses: actions/checkout@v4
+        with:
+          ref: 811056e50c7bf18bddaaa3f0c846736fd8e534d5
+          persist-credentials: false
+
+      - name: Checkout compiler using existing read-only deploy key
+        uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          # Test the merged source-verified TypeId adapter (not the old mixed-global
+          # branch) without changing compiler production history.
+          # Manual dispatch can still select any explicit source_ref.
+          ref: 7cd130e3a93ba2e4b1c4fa34dfc65b5e97271e7c
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+
+      - name: Resolve exact frontend source pins from checked-out compiler
+        id: frontend-pins
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          from pathlib import Path
+          import re
+          import tomllib
+
+          with Path("compiler/crates/driver/Cargo.toml").open("rb") as f:
+              driver = tomllib.load(f)["dependencies"]
+          with Path("compiler/tools/mini-c-driver/Cargo.toml").open("rb") as f:
+              mini = tomllib.load(f)["dependencies"]
+          # The Mini-C syntax/sema crates moved into a separate workspace.
+          # The main driver preprocessor may use a DIFFERENT pinned revision.
+          def pin(deps, crate, repo):
+              dep = deps[crate]
+              assert dep["git"] == f"ssh://git@github.com/bingordo/{repo}.git"
+              sha = dep["rev"]
+              assert re.fullmatch(r"[0-9a-f]{40}", sha), (crate, sha)
+              return sha
+          oberon = pin(driver, "oberon-front-ir", "oberon")
+          preprocessor = pin(driver, "mini-c-preprocess", "mini-c")
+          syntax = pin(mini, "mini-c-syntax", "mini-c")
+          sema = pin(mini, "mini-c-sema", "mini-c")
+          assert syntax == sema, "Mini-C syntax/sema must use one source revision"
+          assert driver["mini-c-preprocess"]["features"] == ["internal-rcc"]
+          print(f"oberon_sha={oberon}")
+          print(f"mini_c_frontend_sha={syntax}")
+          print(f"mini_c_preprocess_sha={preprocessor}")
+          PY
+
+      - name: Checkout pinned Oberon frontend source
+        uses: actions/checkout@v4
+        with:
+          repository: bingordo/oberon
+          ref: ${{ steps.frontend-pins.outputs.oberon_sha }}
+          path: oberon
+          persist-credentials: false
+
+      - name: Checkout pinned Mini-C frontend source
+        uses: actions/checkout@v4
+        with:
+          repository: bingordo/mini-c
+          ref: ${{ steps.frontend-pins.outputs.mini_c_preprocess_sha }}
+          path: mini-c
+          persist-credentials: false
+      - name: Checkout compiler-pinned Mini-C for generated-C compatibility audit
+        uses: actions/checkout@v4
+        with:
+          repository: bingordo/mini-c
+          # Use precisely the grammar and checker revision required by the
+          # bootstrapped driver rather than a historical parser snapshot.
+          ref: ${{ steps.frontend-pins.outputs.mini_c_frontend_sha }}
+          path: mini-c-compat
+          persist-credentials: false
+      - name: Checkout pinned mrustc
+        uses: actions/checkout@v4
+        with:
+          repository: thepowersgang/mrustc
+          ref: bd11a1a17d3f548e90c710dc247785073fdc8d28
+          path: mrustc
+          persist-credentials: false
+
+      - name: Identify mrustc cache revision
+        id: mrustc-revision
+        shell: bash
+        run: echo "sha=$(git -C mrustc rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Apply temporary mrustc proc-macro hygiene compatibility patch
+        shell: bash
+        working-directory: mrustc
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("src/ident.cpp")
+          text = path.read_text()
+          old = """bool Ident::Hygiene::is_visible(const Hygiene& src) const
+          {
+              // HACK: Disable hygiene for now
+              //return true;
+          """
+          new = """bool Ident::Hygiene::is_visible(const Hygiene& src) const
+          {
+              // TEMPORARY BOOTSTRAP WORKAROUND: the pinned proc-macro bridge
+              // drops identifier hygiene when serializing TokenTree::Ident.
+              // Accept all contexts for this isolated bootstrap experiment.
+              return true;
+          """
+          if old not in text:
+              raise SystemExit("mrustc hygiene patch anchor changed")
+          path.write_text(text.replace(old, new, 1))
+          PY
+          grep -A5 -F 'bool Ident::Hygiene::is_visible' src/ident.cpp
+
+
+      - name: Restore prebuilt mrustc and Rust 1.90 libraries
+        id: mrustc-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            mrustc/bin
+            mrustc/output-1.90.0
+          key: mrustc-bootstrap-hygiene-v2-${{ runner.os }}-ubuntu2404-rust190-${{ steps.mrustc-revision.outputs.sha }}
+          restore-keys: |
+            mrustc-bootstrap-v1-${{ runner.os }}-ubuntu2404-rust190-${{ steps.mrustc-revision.outputs.sha }}
+
+      - name: Install mrustc build dependencies when the toolchain needs building
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ steps.mrustc-cache.outputs.cache-hit }}" == "true" ]] &&
+             [[ -x mrustc/bin/mrustc ]] &&
+             [[ -x mrustc/bin/minicargo ]] &&
+             [[ -f mrustc/output-1.90.0/libcore.rlib ]]; then
+            echo "Cached mrustc is complete; skipping apt install." >> "$GITHUB_STEP_SUMMARY"
+          else
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends build-essential zlib1g-dev pkg-config cmake curl python3 libssl-dev
+          fi
+          # GCC and Cargo are required even when mrustc itself came from cache.
+          command -v gcc
+          command -v cargo
+          command -v python3
+
+      - name: Record reproducibility inputs and target crates
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Compiler SHA: $(git -C compiler rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+          echo "mrustc SHA: $(git -C mrustc rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+          echo "Host: $(uname -m) / $(lsb_release -rs)" >> "$GITHUB_STEP_SUMMARY"
+          echo "Rust crate editions:" >> "$GITHUB_STEP_SUMMARY"
+          grep -Rh '^edition[[:space:]]*=' compiler/crates/*/Cargo.toml | sort | uniq -c >> "$GITHUB_STEP_SUMMARY"
+          echo "First target: compiler-ir (no frontend dependency); then compiler-opt, backend, driver." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build mrustc and matching Rust 1.90 libraries
+        id: toolchain
+        shell: bash
+        working-directory: mrustc
+        env:
+          RUSTC_VERSION: '1.90.0'
+          MRUSTC_TARGET_VER: '1.90'
+          OUTDIR_SUF: '-1.90.0'
+          PARLEVEL: '2'
+        run: |
+          set -euo pipefail
+          if [[ -f output-1.90.0/libcore.rlib ]] && \
+             [[ -f output-1.90.0/libproc_macro.rlib ]] && \
+             [[ -x bin/minicargo ]]; then
+            # Reuse the compatible Rust 1.90 libraries from the v1 cache,
+            # but rebuild the C++ mrustc executable with the hygiene patch.
+            echo "Reusing prebuilt Rust 1.90 libraries; rebuilding patched mrustc only" >> "$GITHUB_STEP_SUMMARY"
+            timeout --signal=TERM --kill-after=10s 20m make -j2
+          else
+            # No compatible library cache: perform a full toolchain build.
+            timeout --signal=TERM --kill-after=10s 20m make -j2
+            timeout --signal=TERM --kill-after=10s 10m make RUSTCSRC
+            timeout --signal=TERM --kill-after=10s 55m make -f minicargo.mk LIBS
+          fi
+          test -x bin/mrustc
+          test -x bin/minicargo
+          test -f output-1.90.0/libcore.rlib
+          test -f output-1.90.0/libproc_macro.rlib
+
+      - name: Cache validated mrustc toolchain
+        if: success() && steps.mrustc-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            mrustc/bin
+            mrustc/output-1.90.0
+          key: mrustc-bootstrap-hygiene-v2-${{ runner.os }}-ubuntu2404-rust190-${{ steps.mrustc-revision.outputs.sha }}
+
+      - name: Snapshot C files before translation
+        shell: bash
+        run: |
+          find mrustc -type f -name '*.c' -printf '%P\n' | LC_ALL=C sort > "$RUNNER_TEMP/mrustc-c-before.txt"
+
+      - name: Attempt compiler-ir Rust-to-C emission
+        id: translate
+        shell: bash
+        working-directory: mrustc
+        env:
+          RUSTC_VERSION: '1.90.0'
+          MRUSTC_TARGET_VER: '1.90'
+          OUTDIR_SUF: '-1.90.0'
+          PARLEVEL: '2'
+          CC: gcc
+        run: |
+          set -euo pipefail
+          # This is deliberately a bounded first-crate feasibility probe, not
+          # an assertion that the full Cargo workspace is supported.
+          set +e
+          # minicargo's positional argument is the crate DIRECTORY, not Cargo.toml.
+          # Share one fresh per-run directory across all compiler crate probes.
+          # minicargo can now reuse compiler-ir and other completed dependencies.
+          # Do not persist private generated C/rlibs in public Actions caches.
+          timeout --signal=TERM --kill-after=10s 20m bin/minicargo \
+            -L output-1.90.0 -o output-compiler-bootstrap \
+            ../compiler/crates/ir > "$RUNNER_TEMP/mrustc-probe.log" 2>&1
+          rc=$?
+          set -e
+          echo "mrustc/minicargo exit code: $rc" >> "$GITHUB_STEP_SUMMARY"
+          find . -type f -name '*.c' -printf '%P\n' | LC_ALL=C sort > "$RUNNER_TEMP/mrustc-c-after.txt"
+          # Before-snapshot is relative to mrustc/; after-snapshot is also
+          # relative to mrustc/, avoiding false differences from prefix changes.
+          comm -13 "$RUNNER_TEMP/mrustc-c-before.txt" "$RUNNER_TEMP/mrustc-c-after.txt" > "$RUNNER_TEMP/mrustc-c-new.txt"
+          echo "New C files from attempted translation: $(wc -l < "$RUNNER_TEMP/mrustc-c-new.txt")" >> "$GITHUB_STEP_SUMMARY"
+          echo "All C files (includes prebuilt Rust stdlib): $(wc -l < "$RUNNER_TEMP/mrustc-c-after.txt")" >> "$GITHUB_STEP_SUMMARY"
+          # Do not print private compiler source or raw diagnostics into public CI.
+          python3 - "$RUNNER_TEMP/mrustc-probe.log" "$GITHUB_STEP_SUMMARY" <<'PY'
+          import pathlib, re, sys
+          log = pathlib.Path(sys.argv[1]).read_text(errors="replace")
+          categories = {
+              "manifest or dependency resolution": r"failed to (load|parse|select|resolve)|dependency|manifest",
+              "missing files or paths": r"No such file|not found|cannot open",
+              "unsupported Rust feature": r"unsupported|not implemented|unimplemented|TODO",
+              "type or parsing error": r"parse error|type error|error:|ERROR:",
+              "compiler crash": r"SIGSEGV|segmentation fault|panic|assertion failed",
+              "GCC diagnostic": r"gcc: error|fatal error:|compilation terminated",
+          }
+          print("Diagnostic categories (counts; non-exclusive):", file=open(sys.argv[2], "a"))
+          with open(sys.argv[2], "a") as out:
+              for name, pattern in categories.items():
+                  print(f"- {name}: {len(re.findall(pattern, log, re.I))}", file=out)
+          PY
+          echo "Target translation must succeed before GCC syntax and object tests run." >> "$GITHUB_STEP_SUMMARY"
+          if (( rc != 0 )); then
+            # Only show a bounded, non-source-bearing summary here. Private
+            # diagnostics remain in the runner temp log.
+            echo "minicargo failed; inspect diagnostic categories above." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "probe_exit=$rc" >> "$GITHUB_OUTPUT"
+          # A nonzero exit is a real failed acceptance gate, not a green probe.
+          exit "$rc"
+
+      - name: Generate small real mrustc compiler-ir executable C as reduction seed
+        if: always() && steps.translate.outcome == 'success'
+        shell: bash
+        working-directory: mrustc
+        env:
+          RUSTC_VERSION: '1.90.0'
+          MRUSTC_TARGET_VER: '1.90'
+          OUTDIR_SUF: '-1.90.0'
+          PARLEVEL: '2'
+          CC: gcc
+        run: |
+          set -euo pipefail
+          timeout --signal=TERM --kill-after=10s 15m bin/minicargo \
+            -L output-1.90.0 -o output-compiler-bootstrap \
+            ../bootstrap/mrustc-gcc-smoke > "$RUNNER_TEMP/mrustc-small-smoke.log" 2>&1
+          # The compiler-ir library alone emits a 65+ MB file. This
+          # source-owned public executable smoke emits a much smaller C unit
+          # without compiling the unrelated optimizer, backends, or driver.
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          from pathlib import Path
+          units=[p.stat().st_size for p in Path("output-compiler-bootstrap").rglob("*.c") if p.is_file() and p.stat().st_size]
+          assert len(units) >= 2, "expected library C plus executable C"
+          print("Generated-C unit count:", len(units))
+          print("Smallest generated-C bytes:", min(units))
+          assert min(units) < 1024*1024, "missing <1MiB executable seed"
+          PY
+
+
+
+      - name: Checkout native EDG audit scripts
+        uses: actions/checkout@v4
+        with:
+          ref: b054bc0b84cb82bc4c05f2997cd0c84e3f9cb2aa
+          path: native-edg-scripts
+          persist-credentials: false
+      - name: Install native EDG audit scripts
+        run: cp -a native-edg-scripts/bootstrap/. bootstrap/
+      - name: Checkout pinned EDG callable frontend source for C compatibility audit
+        if: always() && steps.translate.outcome == 'success'
+        uses: actions/checkout@v4
+        with:
+          repository: bingundu/edgcpp
+          ref: b195677be8b9b56c8337afad6be8064d21a54082
+          path: edgcpp
+          persist-credentials: false
+
+      - name: Resolve native EDG Rust bridge revision from checked-out compiler
+        id: native-edg-pin
+        if: always() && steps.translate.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import re
+          import tomllib
+          with open("compiler/tools/edg-driver/Cargo.toml", "rb") as f:
+              dependencies = tomllib.load(f)["dependencies"]
+          dep = dependencies["edgcpp"]
+          assert dep["git"] == "https://github.com/bingordo/edgcpp-rust.git"
+          rev = dep["rev"]
+          assert re.fullmatch(r"[0-9a-f]{40}", rev), "invalid source-pinned EDG bridge"
+          print("sha=" + rev)
+          PY
+
+      - name: Checkout compiler-pinned EDG Rust bridge for C compatibility audit
+        if: always() && steps.native-edg-pin.outcome == 'success'
+        uses: actions/checkout@v4
+        with:
+          repository: bingordo/edgcpp-rust
+          ref: ${{ steps.native-edg-pin.outputs.sha }}
+          path: edgcpp-rust
+          persist-credentials: false
+
+      - name: Restore distro C-Reduce/GDB binary package downloads
+        # Cache ONLY public APT binary packages, never generated compiler C.
+        if: always() && steps.translate.outcome == 'success'
+        id: edg-apt-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/edg-debug-apt-cache
+          # Pinned EDG container digest determines the compatible distro/ABI.
+          key: edg-debug-apt-v1-linux-amd64-ci14b3948c
+
+      - name: Probe real mrustc C through EDG parse and native TypeId gates
+        if: always() && steps.translate.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Audit the real C already generated from compiler-ir and other
+          # crates even when the optional full driver GCC bootstrap fails.
+          # The original source C is not uploaded or published.
+          selection="$RUNNER_TEMP/mrustc-c-selections.txt"
+          if [[ ! -s "$selection" ]]; then
+            python3 bootstrap/probe-mrustc-c-dialect.py \
+              "$PWD/mrustc/output-compiler-bootstrap" "$selection"
+          fi
+          # Parse a small real mrustc TU first, not the 53+ MiB
+          # compiler-ir library that previously segfaulted in EDG.
+          # Keep the original large representative as a separate scale gate.
+          source=$(python3 - "$PWD/mrustc/output-compiler-bootstrap" <<'PY'
+          from pathlib import Path
+          import sys
+          files = [p for p in Path(sys.argv[1]).rglob("*.c") if p.is_file() and p.stat().st_size > 0]
+          if not files:
+              raise SystemExit("no real generated C files")
+          print(min(files, key=lambda p: (p.stat().st_size, str(p))))
+          PY
+          )
+          large_source=$(python3 - "$PWD/mrustc/output-compiler-bootstrap" <<'PY'
+          from pathlib import Path
+          import sys
+          files = [p for p in Path(sys.argv[1]).rglob("*.c") if p.is_file() and p.stat().st_size > 0]
+          print(max(files, key=lambda p: (p.stat().st_size, str(p))))
+          PY
+          )
+          test -f "$source" && test -f "$large_source"
+          case "$source" in "$PWD"/*) ;; *) echo "invalid small C sample path"; exit 1;; esac
+          case "$large_source" in "$PWD"/*) ;; *) echo "invalid large C sample path"; exit 1;; esac
+          relative="${source#"$PWD"/}"
+          large_relative="${large_source#"$PWD"/}"
+          echo "EDG generated-C audit small bytes=$(stat -c %s "$source") large bytes=$(stat -c %s "$large_source")" >> "$GITHUB_STEP_SUMMARY"
+          # C-Reduce is diagnostic-only, active for this draft PR or manual
+          # workflow_dispatch opt-in. Main bootstrap skips the reduction.
+          set +e
+          timeout --signal=TERM --kill-after=20s 30m docker run --rm \
+            --cap-add=SYS_PTRACE --security-opt seccomp=unconfined \
+            --entrypoint /bin/bash \
+            -v "$PWD:/workspace" \
+            -v "$RUNNER_TEMP:/audit-tmp" \
+            -e "AUDIT_SOURCE=/workspace/$relative" \
+            -e "AUDIT_LARGE_SOURCE=/workspace/$large_relative" \
+            -e "EDG_RUN_CREDUCE=0" \
+            ghcr.io/edgcpp/ci-runner@sha256:14b3948c2ce12cfa5472e5a6c468393d15426f3a67685cc35d830ea5db2acdf8 \
+            -euo pipefail /workspace/bootstrap/run-mrustc-edg-gap.sh \
+            > "$RUNNER_TEMP/mrustc-edg-audit.log" 2>&1
+          rc=$?
+          set -e
+          echo "EDG audit runner exit=$rc (diagnostic only)" | tee -a "$GITHUB_STEP_SUMMARY"
+          grep -E '^(EDG_GNU_ATTR_PARSE_[A-Z_]+_EXIT|EDG_C_(PARSE|TYPEID|LARGE_PARSE)_EXIT|EDG_C_(PARSE|LARGE_PARSE|LARGE_STACK64M_PARSE)_(CLASS|WALL_SECONDS|PEAK_RSS_KB)|EDG_C_LARGE_STACK64M_PARSE_EXIT|EDG_C_LARGE_STACK64M_RETRY|EDG_C_GDB_[A-Z0-9_]+|EDG_CREDUCE_[A-Z0-9_]+|EDG_C_SAMPLE_BYTES|EDG_C_LARGE_BYTES|EDG_C_TYPEID_[A-Z0-9_]+)=' "$RUNNER_TEMP/mrustc-edg-audit.log" | tee -a "$GITHUB_STEP_SUMMARY" || true
+          if ! grep -q '^EDG_C_PARSE_EXIT=' "$RUNNER_TEMP/mrustc-edg-audit.log"; then
+            echo 'EDG generated-C audit did not reach the parser (preflight/toolchain failure); no attribute/ABI compatibility result.' | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+          echo 'EDG audit diagnostic tail:'
+          python3 - "$RUNNER_TEMP/mrustc-edg-audit.log" <<'PY'
+          import re,sys
+          for line in open(sys.argv[1],errors="replace"):
+              loc=re.search(r"-->\s+([a-zA-Z0-9_./-]+\.rs:[0-9]+:[0-9]+)",line)
+              if loc: print("EDG_RUST_LOCATION="+loc.group(1))
+              if re.search(r"panicked at|error\[E[0-9]+\]|error:|assertion failed",line):
+                  m=re.search(r"error\[E[0-9]+\]|panicked at|assertion failed|error:",line)
+                  print("EDG_FAILURE_KIND="+m.group())
+                  loc=re.search(r"([a-zA-Z0-9_-]+\.rs):([0-9]+):([0-9]+)",line)
+                  if loc: print("EDG_FAILURE_SITE="+loc.group())
+          PY
+          find compiler edgcpp-rust -name atomic_storage.rs -print
+          echo 'Raw diagnostic log retained on runner only.'
+          # A missing toolchain or a tested unsupported C feature does not
+          # invalidate the established independent GCC bootstrap.
+          exit "$rc"
+ "$RUNNER_TEMP/mrustc-edg-audit.log"
+          grep -q '^EDG_C_LARGE_PARSE_EXIT=0
+      - name: Generate small real mrustc compiler-ir executable C as reduction seed
+        if: always() && steps.translate.outcome == 'success'
+        shell: bash
+        working-directory: mrustc
+        env:
+          RUSTC_VERSION: '1.90.0'
+          MRUSTC_TARGET_VER: '1.90'
+          OUTDIR_SUF: '-1.90.0'
+          PARLEVEL: '2'
+          CC: gcc
+        run: |
+          set -euo pipefail
+          timeout --signal=TERM --kill-after=10s 15m bin/minicargo \
+            -L output-1.90.0 -o output-compiler-bootstrap \
+            ../bootstrap/mrustc-gcc-smoke > "$RUNNER_TEMP/mrustc-small-smoke.log" 2>&1
+          # The compiler-ir library alone emits a 65+ MB file. This
+          # source-owned public executable smoke emits a much smaller C unit
+          # without compiling the unrelated optimizer, backends, or driver.
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          from pathlib import Path
+          units=[p.stat().st_size for p in Path("output-compiler-bootstrap").rglob("*.c") if p.is_file() and p.stat().st_size]
+          assert len(units) >= 2, "expected library C plus executable C"
+          print("Generated-C unit count:", len(units))
+          print("Smallest generated-C bytes:", min(units))
+          assert min(units) < 1024*1024, "missing <1MiB executable seed"
+          PY
+
+
+
+      - name: Expand safe diagnostic classification
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path("bootstrap/probe-mrustc-cranelift-reference.py")
+          s=p.read_text()
+          anchor='        codes = sorted('
+          pos=s.index(anchor)
+          import textwrap
+          extra = textwrap.dedent("""
+              for line in msg.splitlines():
+                  if not re.search(r"unsupported|not implemented|error|failed", line, re.I):
+                      continue
+                  vocabulary = set("unsupported not implemented error failed atomic atomics load store exchange compare fetch add sub and or xor fence ordering relaxed acquire release seq_cst statement expression auto type alignment aligned int128 aggregate struct union initializer tls thread local function pointer variadic varargs cast conversion builtin instruction lowering operation opcode bitfield global constant integer floating vector signed unsigned size layout call return parameter argument".split())
+                  words = re.findall(r"[A-Za-z_][A-Za-z_0-9]*", line.lower())
+                  safe = [w if w in vocabulary else "_" for w in words]
+                  print("DIAG_SHAPE="+" ".join(safe[:40]), flush=True)
+                  break
+          """)
+          s=s[:pos]+textwrap.indent(extra,"        ")+s[pos:]
+          p.write_text(s)
+          PY
+
+      - name: Build and probe Mini-C Cranelift reference
+        id: minic-clif
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.99.1 --profile minimal > "$RUNNER_TEMP/clif-rust.log" 2>&1
+          set +e
+          cargo +1.99.1 build --release --manifest-path mini-c-compat/Cargo.toml -p mini-c-cranelift --no-default-features > "$RUNNER_TEMP/minic-clif-build.log" 2>&1
+          rc=$?
+          set -e
+          echo "MINIC_CLIF_BUILD_EXIT=$rc"
+          if (( rc != 0 )); then
+            grep -oE 'error\[E[0-9]{4}\]' "$RUNNER_TEMP/minic-clif-build.log" | sort -u || true
+            exit "$rc"
+          fi
+          python3 bootstrap/probe-mrustc-cranelift-reference.py minic "$PWD/mini-c-compat/target/release/mini-c-cranelift" "$PWD/mrustc/output-compiler-bootstrap"
+
+
+      - name: Checkout Mini-C type-only qualifier candidate independently of compiler pin
+        uses: actions/checkout@v4
+        with:
+          repository: bingordo/mini-c
+          ref: 2fc0bd4a399d065c6ac64aca5a1e1eec85d43d7f
+          path: mini-c-current
+          persist-credentials: false
+
+      - name: Compare current Mini-C parser and Cranelift against real C and public headers
+        id: minic-current
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.99.1 build --release --manifest-path mini-c-current/Cargo.toml -p mini-c-cranelift -p mini-c --no-default-features > "$RUNNER_TEMP/minic-current-build.log" 2>&1 || {
+            echo "MINIC_CURRENT_BUILD_EXIT=1"
+            grep -oE 'error\[E[0-9]{4}\]' "$RUNNER_TEMP/minic-current-build.log" | sort -u || true
+            exit 1
+          }
+          echo "MINIC_CURRENT_BUILD_EXIT=0"
+          # Public GCC header only: identify the exact atomic typedef at the first semantic rejection.
+          printf '#include <stdatomic.h>\n' > "$RUNNER_TEMP/public-atomic.c"
+          gcc -std=gnu11 -E -P -x c "$RUNNER_TEMP/public-atomic.c" > "$RUNNER_TEMP/public-atomic.i"
+          grep -nE 'typedef.*_Atomic|_Atomic.*atomic_' "$RUNNER_TEMP/public-atomic.i" | head -n 60
+          python3 - <<'PY'
+          import subprocess,tempfile
+          from pathlib import Path
+          driver=Path("mini-c-current/target/release/mini-c-cranelift").resolve()
+          cases={
+              "stddef":"#include <stddef.h>\nint test(void){return 42;}\n",
+              "stdint":"#include <stdint.h>\nint test(void){return 42;}\n",
+              "stdatomic":"#include <stdatomic.h>\nint test(void){return 42;}\n",
+              "stdlib":"#include <stdlib.h>\nint test(void){return 42;}\n",
+              "gnu_tls_decl":"#include <setjmp.h>\nextern __thread jmp_buf *panic_target;\nextern __thread void *panic_value;\nint test(void){return 42;}\n",
+              "c11_tls_decl":"extern _Thread_local int counter;\nint test(void){return 42;}\n",
+              "gnu_tls_access":"__thread int counter=7;\nint test(void){return ++counter;}\n",
+              **{name.replace("/","_").replace(".","_"):"#include <"+name+">\nint test(void){return 42;}\n" for name in ("stdio.h","string.h","stdbool.h","assert.h","limits.h","errno.h","setjmp.h","math.h","unistd.h","time.h","stdarg.h","sys/types.h","sys/stat.h")},
+              "aligned_member":"struct X { char a; long b __attribute__((__aligned__(16))); };\nint test(void){return sizeof(struct X)==32;}\n",
+              "alignof_member":"struct X { char a; long b __attribute__((__aligned__(__alignof__(long)))); };\nint test(void){return sizeof(struct X)==16;}\n",
+          }
+          with tempfile.TemporaryDirectory() as d:
+              for name,source in cases.items():
+                  p=Path(d)/"probe.c"; p.write_text(source)
+                  out=Path(d)/"probe.o";out.unlink(missing_ok=True)
+                  r=subprocess.run([str(driver),"-std=gnu11","--cpp=cc","--emit-obj",str(out),str(p)],capture_output=True,text=True,timeout=60)
+                  print(f"PUBLIC_CURRENT_{name.upper()}_EXIT={r.returncode}",flush=True)
+                  # Public, synthetic inputs only; no private C diagnostics.
+                  for line in r.stderr.splitlines()[:3]:
+                      print(f"PUBLIC_CURRENT_{name.upper()}_DIAG={line[:300]}",flush=True)
+          PY
+          printf 'int f(int x) { return __extension__ ({ __auto_type y = (x); y; }); }\n' > "$RUNNER_TEMP/statement-expression.c"
+          "$PWD/mini-c-current/target/release/mini-c-cranelift" -std=gnu11 --cpp=cc --emit-obj "$RUNNER_TEMP/statement-expression.o" "$RUNNER_TEMP/statement-expression.c" || true
+          python3 bootstrap/probe-mrustc-cranelift-reference.py minic "$PWD/mini-c-current/target/release/mini-c-cranelift" "$PWD/mrustc/output-compiler-bootstrap" -std=gnu11
+
+      - name: Checkout exact EDG callable source
+        uses: actions/checkout@v4
+        with:
+          repository: bingundu/edgcpp
+          ref: b195677be8b9b56c8337afad6be8064d21a54082
+          path: edgcpp
+          persist-credentials: false
+
+      - name: Resolve EDG bridge pin
+        id: edg-pin
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import tomllib
+          with open("compiler/tools/edg-driver/Cargo.toml","rb") as f:
+              print("sha="+tomllib.load(f)["dependencies"]["edgcpp"]["rev"])
+          PY
+
+      - name: Checkout exact EDG bridge
+        uses: actions/checkout@v4
+        with:
+          repository: bingordo/edgcpp-rust
+          ref: ${{ steps.edg-pin.outputs.sha }}
+          path: edgcpp-rust
+          persist-credentials: false
+
+      - name: Build and probe EDG Cranelift reference
+        id: edg-clif
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +e
+          timeout --signal=TERM --kill-after=20s 35m docker run --rm --entrypoint /bin/bash \
+            -v "$PWD:/workspace" -v "$RUNNER_TEMP:/audit-tmp" \
+            ghcr.io/edgcpp/ci-runner@sha256:14b3948c2ce12cfa5472e5a6c468393d15426f3a67685cc35d830ea5db2acdf8 \
+            -euo pipefail /workspace/bootstrap/run-mrustc-edg-cranelift.sh > "$RUNNER_TEMP/edg-clif.log" 2>&1
+          rc=$?
+          set -e
+          echo "EDG_CLIF_PROBE_EXIT=$rc"
+          grep -E "^DIAG_SHAPE=[a-z0-9_ ]+$" "$RUNNER_TEMP/edg-clif.log" || true
+          for tag in "dubious ownership" "commit=" "checksum" "CMake Error" "failed to download" "failed to select" "failed to compile" "Permission denied"; do
+            if grep -Fq "$tag" "$RUNNER_TEMP/edg-clif.log"; then echo "EDG_STAGE_TAG=$tag"; fi
+          done
+          grep -E '^CLIF_MODE=edg SAMPLE=[01] BYTES=[0-9]+ GCC_EXIT=-?[0-9]+ CLIF_EXIT=-?[0-9]+ ELF=[01] SECONDS=[0-9.]+$|^CLIF_DIAG_IDS=([PLST][0-9]{4}(,|$))*$|^CLIF_DIAG_CATEGORIES=([a-z]+(,|$))*$' "$RUNNER_TEMP/edg-clif.log" || true
+          grep -oE 'error\[E[0-9]{4}\]' "$RUNNER_TEMP/edg-clif.log" | sort -u || true
+          grep -E '^DIAG_TAG=(stdatomic|stddef|stdint|stdlib|atomic_type|gnu_attribute|unsupported_type|unsupported_builtin|unsupported_declaration|unsupported_argument|unsupported_parameter|unsupported_global|unsupported_record|unsupported_op|unknown_type)$' "$RUNNER_TEMP/edg-clif.log" || true
+          exit "$rc"
+
+      - name: Require both reference probe outcomes
+        if: always()
+        run: |
+          echo "Mini-C Cranelift: ${{ steps.minic-clif.outcome }}"
+          echo "EDG Cranelift: ${{ steps.edg-clif.outcome }}"
+          test "${{ steps.minic-clif.outcome }}" = success
+          test "${{ steps.edg-clif.outcome }}" = success
+          test "${{ steps.minic-current.outcome }}" = success
+
+  native-minic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 145
+    steps:
+      - name: Checkout compiler-ci smoke fixtures
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Checkout compiler using existing read-only deploy key
+        uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          # Test the merged source-verified TypeId adapter (not the old mixed-global
+          # branch) without changing compiler production history.
+          # Manual dispatch can still select any explicit source_ref.
+          ref: ${{ inputs.source_ref || 'ebc05652da52d83e76c63596fb49a5e9698a2a07' }}
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+
+      - name: Checkout independently proven Rust-to-C input revision
+        uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: 7cd130e3a93ba2e4b1c4fa34dfc65b5e97271e7c
+          path: compiler-translation
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - name: Record independent translation and backend revisions
+        run: |
+          test "$(git -C compiler-translation rev-parse HEAD)" = 7cd130e3a93ba2e4b1c4fa34dfc65b5e97271e7c
+          echo "Translation source: $(git -C compiler-translation rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+          echo "Backend source: $(git -C compiler rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+          # The public smoke executable must use the same translation source.
+          sed -i 's|../../compiler/crates/ir|../../compiler-translation/crates/ir|' bootstrap/mrustc-gcc-smoke/Cargo.toml
+
+      - name: Resolve exact frontend source pins from checked-out compiler
+        id: frontend-pins
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          from pathlib import Path
+          import re
+          import tomllib
+
+          with Path("compiler/crates/driver/Cargo.toml").open("rb") as f:
+              driver = tomllib.load(f)["dependencies"]
+          with Path("compiler/tools/mini-c-driver/Cargo.toml").open("rb") as f:
+              mini = tomllib.load(f)["dependencies"]
+          # The Mini-C syntax/sema crates moved into a separate workspace.
+          # The main driver preprocessor may use a DIFFERENT pinned revision.
+          def pin(deps, crate, repo):
+              dep = deps[crate]
+              assert dep["git"] == f"ssh://git@github.com/bingordo/{repo}.git"
+              sha = dep["rev"]
+              assert re.fullmatch(r"[0-9a-f]{40}", sha), (crate, sha)
+              return sha
+          oberon = pin(driver, "oberon-front-ir", "oberon")
+          preprocessor = pin(driver, "mini-c-preprocess", "mini-c")
+          syntax = pin(mini, "mini-c-syntax", "mini-c")
+          sema = pin(mini, "mini-c-sema", "mini-c")
+          assert syntax == sema, "Mini-C syntax/sema must use one source revision"
+          assert driver["mini-c-preprocess"]["features"] == ["internal-rcc"]
+          print(f"oberon_sha={oberon}")
+          print(f"mini_c_frontend_sha={syntax}")
+          print(f"mini_c_preprocess_sha={preprocessor}")
+          PY
+
+      - name: Checkout pinned Oberon frontend source
+        uses: actions/checkout@v4
+        with:
+          repository: bingordo/oberon
+          ref: ${{ steps.frontend-pins.outputs.oberon_sha }}
+          path: oberon
+          persist-credentials: false
+
+      - name: Checkout pinned Mini-C frontend source
+        uses: actions/checkout@v4
+        with:
+          repository: bingordo/mini-c
+          ref: ${{ steps.frontend-pins.outputs.mini_c_preprocess_sha }}
+          path: mini-c
+          persist-credentials: false
+      - name: Checkout exact manifest-pinned Mini-C frontend
+        uses: actions/checkout@v4
+        with:
+          repository: bingordo/mini-c
+          ref: ${{ steps.frontend-pins.outputs.mini_c_frontend_sha }}
+          path: mini-c-compat
+          persist-credentials: false
+      - name: Checkout pinned mrustc
+        uses: actions/checkout@v4
+        with:
+          repository: thepowersgang/mrustc
+          ref: bd11a1a17d3f548e90c710dc247785073fdc8d28
+          path: mrustc
+          persist-credentials: false
+
+      - name: Identify mrustc cache revision
+        id: mrustc-revision
+        shell: bash
+        run: echo "sha=$(git -C mrustc rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Apply temporary mrustc proc-macro hygiene compatibility patch
+        shell: bash
+        working-directory: mrustc
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("src/ident.cpp")
+          text = path.read_text()
+          old = """bool Ident::Hygiene::is_visible(const Hygiene& src) const
+          {
+              // HACK: Disable hygiene for now
+              //return true;
+          """
+          new = """bool Ident::Hygiene::is_visible(const Hygiene& src) const
+          {
+              // TEMPORARY BOOTSTRAP WORKAROUND: the pinned proc-macro bridge
+              // drops identifier hygiene when serializing TokenTree::Ident.
+              // Accept all contexts for this isolated bootstrap experiment.
+              return true;
+          """
+          if old not in text:
+              raise SystemExit("mrustc hygiene patch anchor changed")
+          path.write_text(text.replace(old, new, 1))
+          PY
+          grep -A5 -F 'bool Ident::Hygiene::is_visible' src/ident.cpp
+
+
+      - name: Restore prebuilt mrustc and Rust 1.90 libraries
+        id: mrustc-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            mrustc/bin
+            mrustc/output-1.90.0
+          key: mrustc-bootstrap-hygiene-v2-${{ runner.os }}-ubuntu2404-rust190-${{ steps.mrustc-revision.outputs.sha }}
+          restore-keys: |
+            mrustc-bootstrap-v1-${{ runner.os }}-ubuntu2404-rust190-${{ steps.mrustc-revision.outputs.sha }}
+
+      - name: Install mrustc build dependencies when the toolchain needs building
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ steps.mrustc-cache.outputs.cache-hit }}" == "true" ]] &&
+             [[ -x mrustc/bin/mrustc ]] &&
+             [[ -x mrustc/bin/minicargo ]] &&
+             [[ -f mrustc/output-1.90.0/libcore.rlib ]]; then
+            echo "Cached mrustc is complete; skipping apt install." >> "$GITHUB_STEP_SUMMARY"
+          else
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends build-essential zlib1g-dev pkg-config cmake curl python3 libssl-dev
+          fi
+          # GCC and Cargo are required even when mrustc itself came from cache.
+          command -v gcc
+          command -v cargo
+          command -v python3
+
+      - name: Record reproducibility inputs and target crates
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Compiler SHA: $(git -C compiler rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+          echo "mrustc SHA: $(git -C mrustc rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+          echo "Host: $(uname -m) / $(lsb_release -rs)" >> "$GITHUB_STEP_SUMMARY"
+          echo "Rust crate editions:" >> "$GITHUB_STEP_SUMMARY"
+          grep -Rh '^edition[[:space:]]*=' compiler/crates/*/Cargo.toml | sort | uniq -c >> "$GITHUB_STEP_SUMMARY"
+          echo "First target: compiler-ir (no frontend dependency); then compiler-opt, backend, driver." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build mrustc and matching Rust 1.90 libraries
+        id: toolchain
+        shell: bash
+        working-directory: mrustc
+        env:
+          RUSTC_VERSION: '1.90.0'
+          MRUSTC_TARGET_VER: '1.90'
+          OUTDIR_SUF: '-1.90.0'
+          PARLEVEL: '2'
+        run: |
+          set -euo pipefail
+          if [[ -f output-1.90.0/libcore.rlib ]] && \
+             [[ -f output-1.90.0/libproc_macro.rlib ]] && \
+             [[ -x bin/minicargo ]]; then
+            # Reuse the compatible Rust 1.90 libraries from the v1 cache,
+            # but rebuild the C++ mrustc executable with the hygiene patch.
+            echo "Reusing prebuilt Rust 1.90 libraries; rebuilding patched mrustc only" >> "$GITHUB_STEP_SUMMARY"
+            timeout --signal=TERM --kill-after=10s 20m make -j2
+          else
+            # No compatible library cache: perform a full toolchain build.
+            timeout --signal=TERM --kill-after=10s 20m make -j2
+            timeout --signal=TERM --kill-after=10s 10m make RUSTCSRC
+            timeout --signal=TERM --kill-after=10s 55m make -f minicargo.mk LIBS
+          fi
+          test -x bin/mrustc
+          test -x bin/minicargo
+          test -f output-1.90.0/libcore.rlib
+          test -f output-1.90.0/libproc_macro.rlib
+
+      - name: Cache validated mrustc toolchain
+        if: success() && steps.mrustc-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            mrustc/bin
+            mrustc/output-1.90.0
+          key: mrustc-bootstrap-hygiene-v2-${{ runner.os }}-ubuntu2404-rust190-${{ steps.mrustc-revision.outputs.sha }}
+
+      - name: Snapshot C files before translation
+        shell: bash
+        run: |
+          find mrustc -type f -name '*.c' -printf '%P\n' | LC_ALL=C sort > "$RUNNER_TEMP/mrustc-c-before.txt"
+
+      - name: Attempt compiler-ir Rust-to-C emission
+        id: translate
+        shell: bash
+        working-directory: mrustc
+        env:
+          RUSTC_VERSION: '1.90.0'
+          MRUSTC_TARGET_VER: '1.90'
+          OUTDIR_SUF: '-1.90.0'
+          PARLEVEL: '2'
+          CC: gcc
+        run: |
+          set -euo pipefail
+          # This is deliberately a bounded first-crate feasibility probe, not
+          # an assertion that the full Cargo workspace is supported.
+          set +e
+          # minicargo's positional argument is the crate DIRECTORY, not Cargo.toml.
+          # Share one fresh per-run directory across all compiler crate probes.
+          # minicargo can now reuse compiler-ir and other completed dependencies.
+          # Do not persist private generated C/rlibs in public Actions caches.
+          timeout --signal=TERM --kill-after=10s 20m bin/minicargo \
+            -L output-1.90.0 -o output-compiler-bootstrap \
+            ../compiler-translation/crates/ir > "$RUNNER_TEMP/mrustc-probe.log" 2>&1
+          rc=$?
+          set -e
+          echo "mrustc/minicargo exit code: $rc" >> "$GITHUB_STEP_SUMMARY"
+          find . -type f -name '*.c' -printf '%P\n' | LC_ALL=C sort > "$RUNNER_TEMP/mrustc-c-after.txt"
+          # Before-snapshot is relative to mrustc/; after-snapshot is also
+          # relative to mrustc/, avoiding false differences from prefix changes.
+          comm -13 "$RUNNER_TEMP/mrustc-c-before.txt" "$RUNNER_TEMP/mrustc-c-after.txt" > "$RUNNER_TEMP/mrustc-c-new.txt"
+          echo "New C files from attempted translation: $(wc -l < "$RUNNER_TEMP/mrustc-c-new.txt")" >> "$GITHUB_STEP_SUMMARY"
+          echo "All C files (includes prebuilt Rust stdlib): $(wc -l < "$RUNNER_TEMP/mrustc-c-after.txt")" >> "$GITHUB_STEP_SUMMARY"
+          # Do not print private compiler source or raw diagnostics into public CI.
+          python3 - "$RUNNER_TEMP/mrustc-probe.log" "$GITHUB_STEP_SUMMARY" <<'PY'
+          import pathlib, re, sys
+          log = pathlib.Path(sys.argv[1]).read_text(errors="replace")
+          categories = {
+              "manifest or dependency resolution": r"failed to (load|parse|select|resolve)|dependency|manifest",
+              "missing files or paths": r"No such file|not found|cannot open",
+              "unsupported Rust feature": r"unsupported|not implemented|unimplemented|TODO",
+              "type or parsing error": r"parse error|type error|error:|ERROR:",
+              "compiler crash": r"SIGSEGV|segmentation fault|panic|assertion failed",
+              "GCC diagnostic": r"gcc: error|fatal error:|compilation terminated",
+          }
+          print("Diagnostic categories (counts; non-exclusive):", file=open(sys.argv[2], "a"))
+          with open(sys.argv[2], "a") as out:
+              for name, pattern in categories.items():
+                  print(f"- {name}: {len(re.findall(pattern, log, re.I))}", file=out)
+          PY
+          echo "Target translation must succeed before GCC syntax and object tests run." >> "$GITHUB_STEP_SUMMARY"
+          if (( rc != 0 )); then
+            # Only show a bounded, non-source-bearing summary here. Private
+            # diagnostics remain in the runner temp log.
+            echo "minicargo failed; inspect diagnostic categories above." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "probe_exit=$rc" >> "$GITHUB_OUTPUT"
+          # A nonzero exit is a real failed acceptance gate, not a green probe.
+          exit "$rc"
+
+      - name: Generate small real mrustc compiler-ir executable C as reduction seed
+        if: always() && steps.translate.outcome == 'success'
+        shell: bash
+        working-directory: mrustc
+        env:
+          RUSTC_VERSION: '1.90.0'
+          MRUSTC_TARGET_VER: '1.90'
+          OUTDIR_SUF: '-1.90.0'
+          PARLEVEL: '2'
+          CC: gcc
+        run: |
+          set -euo pipefail
+          timeout --signal=TERM --kill-after=10s 15m bin/minicargo \
+            -L output-1.90.0 -o output-compiler-bootstrap \
+            ../bootstrap/mrustc-gcc-smoke > "$RUNNER_TEMP/mrustc-small-smoke.log" 2>&1
+          # The compiler-ir library alone emits a 65+ MB file. This
+          # source-owned public executable smoke emits a much smaller C unit
+          # without compiling the unrelated optimizer, backends, or driver.
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          from pathlib import Path
+          units=[p.stat().st_size for p in Path("output-compiler-bootstrap").rglob("*.c") if p.is_file() and p.stat().st_size]
+          assert len(units) >= 2, "expected library C plus executable C"
+          print("Generated-C unit count:", len(units))
+          print("Smallest generated-C bytes:", min(units))
+          assert min(units) < 1024*1024, "missing <1MiB executable seed"
+          PY
+
+
+      - name: Build production Mini-C TypeId driver
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Resolve exact syntax/sema checkout locally without changing production manifests.
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          p=Path("compiler/tools/mini-c-driver/Cargo.toml")
+          s=p.read_text()
+          for name,crate in [("mini-c-syntax","syntax"),("mini-c-sema","sema")]:
+              pattern=rf'(?m)^{name} = \{{[^\n]+\}}$'
+              path=(Path("mini-c-compat/crates")/crate).resolve()
+              assert (path/"Cargo.toml").is_file()
+              s,n=re.subn(pattern,f'{name} = {{ path = "{path}" }}',s)
+              assert n==1
+          p.write_text(s)
+          PY
+          set +e
+          cargo build --release --manifest-path compiler/tools/mini-c-driver/Cargo.toml > "$RUNNER_TEMP/minic-build.log" 2>&1
+          rc=$?
+          set -e
+          echo "MINIC_BUILD_EXIT=$rc"
+          if (( rc != 0 )); then
+            python3 - "$RUNNER_TEMP/minic-build.log" <<'PY'
+          import re,sys
+          from pathlib import Path
+          s=Path(sys.argv[1]).read_text(errors="replace")
+          for code in sorted(set(re.findall(r'error\[(E[0-9]{4})\]',s))):print("MINIC_RUST_ERROR="+code)
+          # Build failures refer to compiler sources, not generated C.
+          for line in s.splitlines():
+              if re.match(r'^error\[E[0-9]{4}\]:|^\s*--> (?:crates|src|tools)/',line):
+                  print("MINIC_BUILD_DIAG="+line[:240])
+          PY
+          fi
+          exit "$rc"
+
+      # Full adapter and GCC ELF/GAS differential run independently in #2459.
+      - name: Build independent Cranelift reference on the identical frontend
+        id: clif_build
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --manifest-path mini-c-compat/Cargo.toml -p mini-c-cranelift --no-default-features
+
+      - name: Build standalone Mini-C checker for stage isolation
+        shell: bash
+        run: cargo build --release --manifest-path mini-c-compat/Cargo.toml -p mini-c --no-default-features
+
+      # Reuse the exact candidate and release build; do not regenerate C for
+      # each public regression. Keep this result independent of replay.
+      - name: Focused public atomic and aggregate member regressions
+        id: focused
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --release --manifest-path mini-c-compat/Cargo.toml -p mini-c-sema --lib
+          cargo test --release --manifest-path compiler/tools/mini-c-driver/Cargo.toml --lib pointer_width_integer_initializers_share_data_relocations
+          cargo test --release --manifest-path compiler/tools/mini-c-driver/Cargo.toml --test gnu_atomic_address
+
+      - name: Attempt real generated C with production Mini-C and independent GCC
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os,re,subprocess,tempfile
+          from pathlib import Path
+          root=Path("mrustc/output-compiler-bootstrap").resolve()
+          driver=Path("compiler/tools/mini-c-driver/target/release/compiler-mini-c").resolve()
+          assert driver.is_file()
+          clif=Path("mini-c-compat/target/release/mini-c-cranelift").resolve()
+          checker=Path("mini-c-compat/target/release/mini-c").resolve()
+          assert checker.is_file()
+          units=sorted((p for p in root.rglob("*.c") if p.is_file() and p.stat().st_size),key=lambda p:p.stat().st_size)
+          assert units
+          def attempt(cmd, log, seconds):
+              with log.open("wb") as f:
+                  try:return subprocess.run(cmd,stdout=f,stderr=subprocess.STDOUT,timeout=seconds).returncode
+                  except subprocess.TimeoutExpired:return 124
+          with tempfile.TemporaryDirectory() as d:
+              tmp=Path(d)
+              # Small actual executable seed first; also try the largest generated library.
+              selected=list(dict.fromkeys([units[0],units[-1]]))
+              failures=0
+              for i,src in enumerate(selected):
+                  print(f"MINIC_SAMPLE={i} BYTES={src.stat().st_size}",flush=True)
+                  gcc=attempt(["gcc","-std=gnu11","-fsyntax-only",str(src)],tmp/"gcc.log",180)
+                  out=tmp/f"native{i}.o"
+                  rc=attempt([str(driver),str(src),"--emit","obj","-o",str(out)],tmp/"native.log",300)
+                  # Separate frontend acceptance from either backend. Start
+                  # with the small seed; the large unit needs independent
+                  # memory/resource investigation rather than another long pass.
+                  checked_msg=""
+                  if i==0:
+                      checked_rc=attempt([str(checker),"check","--cpp=cc","-std=gnu11","--max-errors=8",str(src)],tmp/"checked.log",180)
+                      checked_msg=(tmp/"checked.log").read_text(errors="replace")
+                      checked_ids=sorted(set(re.findall(r'\b[PLST][0-9]{4}\b',checked_msg)))
+                      print(f"CHECKER_SAMPLE={i} EXIT={checked_rc} DIAG_IDS="+",".join(checked_ids),flush=True)
+                  cmsg=""
+                  # Compare the reference backend using the very same generated input.
+                  if clif.is_file():
+                      clif_out=tmp/f"clif{i}.o"
+                      crc=attempt([str(clif),"-std=gnu11","--cpp=cc","--emit-obj",str(clif_out),str(src)],tmp/"clif.log",300)
+                      cmsg=(tmp/"clif.log").read_text(errors="replace")
+                      ccodes=sorted(set(re.findall(r'\b[PLST][0-9]{4}\b',cmsg)))
+                      print(f"CLIF_SAMPLE={i} EXIT={crc} ELF={int(clif_out.is_file() and clif_out.open('rb').read(4)==bytes([127,69,76,70]))} DIAG_IDS="+",".join(ccodes),flush=True)
+                      if i==0 and crc!=0:
+                          # Reparse GCC-preprocessed input; only public syntax
+                          # tokens, never source text, paths, or identifiers.
+                          pre=tmp/"private-preprocessed.c"
+                          with pre.open("wb") as dst, (tmp/"cpp.log").open("wb") as err:
+                              pp=subprocess.run(["gcc","-std=gnu11","-E","-P",str(src)],stdout=dst,stderr=err,timeout=180)
+                          if pp.returncode==0:
+                              replay=attempt([str(clif),"-std=gnu11","--cpp=none","--emit-obj",str(tmp/"replay.o"),str(pre)],tmp/"replay.log",180)
+                              raw=(tmp/"replay.log").read_text(errors="replace")
+                              m=re.search(r":(\d+):(\d+): error\[(S[0-9]{4})\]",raw)
+                              print("CLIF_RAW_EXIT="+str(replay)+" LOCATED="+str(int(m is not None)),flush=True)
+                              vocab=set("int long short signed unsigned char void float double struct union enum const volatile extern static typedef inline __attribute__ __attribute __extension__ __auto_type __typeof__ typeof __thread _Thread_local __asm__ __asm asm __aligned__ aligned __inline __inline__ _Noreturn __attribute __declspec __typeof __typeof__ __const __const__ __volatile __volatile__ __signed__ __signed __restrict__ __restrict _Float16 _Float32 _Float32x _Float64 _Float64x _Float128 __int128_t __uint128_t __builtin_offsetof __builtin_types_compatible_p __builtin_expect __builtin_unreachable __builtin_va_arg __builtin_va_start __builtin_va_end __builtin_va_copy __label__ __real__ __imag__ __complex__ _Complex _Generic __vector __vector__ __auto_type __alignof __alignof__ __builtin_va_list __int128 __float128 _Atomic _Alignas _Alignof __restrict __restrict__ if else for while return goto case default switch break continue".split())|set("(){}[];,=*&:+-/%<>!~?")
+                              expected=re.search(r"expected '([^'\n]*)', found '([^'\n]*)'",raw)
+                              if expected:
+                                  found=expected[2]
+                                  def token_class(s):
+                                      if s in vocab: return s
+                                      if re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*",s):
+                                          return "reserved-identifier" if s.startswith("__") else "identifier"
+                                      if s.startswith('"'): return "string"
+                                      if s.startswith("'"): return "character"
+                                      if s[:1].isdigit(): return "number"
+                                      return "other"
+                                  print("CLIF_EXPECTED="+token_class(expected[1])+" FOUND="+token_class(found),flush=True)
+                                  # Permit an exact spelling only if independently
+                                  # found in public GCC/system headers or mrustc's
+                                  # public code generator. Never emit private names.
+                                  if token_class(found)=="reserved-identifier":
+                                      public_paths=[Path("/usr/include"),Path("mrustc/src/trans/codegen_c.cpp")]
+                                      gcc_headers=subprocess.check_output(["gcc","-print-file-name=include"],text=True).strip()
+                                      public_paths.append(Path(gcc_headers))
+                                      for public_path in public_paths:
+                                          check=subprocess.run(["grep","-r","-l","-F","-w","--",found,str(public_path)],
+                                                               stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=25)
+                                          if check.returncode==0:
+                                              print("CLIF_PUBLIC_TOKEN="+found,flush=True)
+                                              break
+
+                              if m:
+                                  import itertools
+                                  ln,col=map(int,m.groups()[:2])
+                                  with pre.open(errors="replace") as f:
+                                      row=next(itertools.islice(f,ln-1,ln),"")
+                                  ts=list(re.finditer(r"[A-Za-z_][A-Za-z_0-9]*|[0-9]+|[^\s]",row))
+                                  k=next((j for j,t in enumerate(ts) if t.end()>=col),None)
+                                  if k is not None:
+                                      print("CLIF_TOKEN_SEQUENCE="+",".join(token_class(t.group()) if expected else (t.group() if t.group() in vocab else "other") for t in ts[max(0,k-4):k+6]),flush=True)
+                  # Only compiler-owned diagnostic IDs and fixed categories leave the runner.
+                  msg=(tmp/"native.log").read_text(errors="replace").split("\nusage:",1)[0]
+                  # A real fallthrough rejection must be distinguished from a
+                  # source-level non-returning call. Only emit fixed keywords
+                  # and numeric counts, never the private function name/body.
+                  missing=re.search(r"non-main function '([^']+)' might fall through",msg)
+                  if missing:
+                      generated=src.read_text(errors="replace")
+                      name=re.escape(missing.group(1))
+                      decls=re.finditer(r"\b"+name+r"\s*\([^;{}]*\)\s*\{",generated)
+                      for decl in decls:
+                          start=decl.end()
+                          # Skip comments and strings when counting braces.
+                          tokens=re.finditer(r'/\*[\s\S]*?\*/|//[^\n]*|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[{}]',generated[start:])
+                          depth=1
+                          for token in tokens:
+                              if token.group()=="{": depth+=1
+                              elif token.group()=="}":
+                                  depth-=1
+                                  if depth==0:
+                                      body=generated[start:start+token.start()]
+                                      print("NATIVE_FALLTHROUGH_BODY_BYTES="+str(len(body)),flush=True)
+                                      for key,pattern in {
+                                          "return":r"\breturn\b",
+                                          "abort":r"\babort\s*\(",
+                                          "exit":r"\b(?:exit|_Exit|_exit)\s*\(",
+                                          "builtin_unreachable":r"\b__builtin_unreachable\s*\(",
+                                          "builtin_trap":r"\b__builtin_trap\s*\(",
+                                          "switch":r"\bswitch\s*\(",
+                                          "default":r"\bdefault\s*:",
+                                          "goto":r"\bgoto\b",
+                                          "loop":r"\b(?:while|for)\s*\(",
+                                      }.items():
+                                          print("NATIVE_FALLTHROUGH_"+key.upper()+"="+str(len(re.findall(pattern,body))),flush=True)
+                                      break
+                          if depth==0:break
+
+                  builtin=re.search(r"unsupported compiler builtin ([A-Za-z_][A-Za-z_0-9]*)",msg)
+                  if builtin:
+                      public={"__atomic_load","__atomic_store","__atomic_exchange","__atomic_compare_exchange","__atomic_load_n","__atomic_store_n","__atomic_exchange_n","__atomic_compare_exchange_n","__atomic_fetch_add","__atomic_fetch_sub","__atomic_fetch_and","__atomic_fetch_or","__atomic_fetch_xor","__atomic_is_lock_free","__atomic_always_lock_free","__atomic_test_and_set","__atomic_clear","__atomic_thread_fence","__atomic_signal_fence","__builtin_expect","__builtin_unreachable","__builtin_trap","__builtin_memcpy","__builtin_memset","__builtin_memmove","__builtin_add_overflow","__builtin_sub_overflow","__builtin_mul_overflow"}
+                      # Public GNU spellings not yet in the small historical list.
+                      public.update("__builtin_abort __builtin_alloca __builtin_alloca_with_align __builtin_assume_aligned __builtin_constant_p __builtin_object_size __builtin_dynamic_object_size __builtin_prefetch __builtin_bswap16 __builtin_bswap32 __builtin_bswap64 __builtin_clz __builtin_clzl __builtin_clzll __builtin_ctz __builtin_ctzl __builtin_ctzll __builtin_popcount __builtin_popcountl __builtin_popcountll __builtin_ffs __builtin_ffsl __builtin_ffsll __builtin_parity __builtin_parityl __builtin_parityll __builtin_memcmp __builtin_strlen __builtin_strcmp __builtin_memcpy_chk __builtin_memmove_chk __builtin_memset_chk __builtin_setjmp __builtin_longjmp __builtin_return_address __builtin_frame_address __builtin_va_start __builtin_va_end __builtin_va_copy __builtin_va_arg __builtin_types_compatible_p __builtin_choose_expr __builtin_offsetof __builtin_signbit __builtin_isfinite __builtin_isinf __builtin_isnan __builtin_nan __builtin_nanf __builtin_fabs __builtin_fabsf __builtin_copysign __builtin_copysignf __builtin_sqrt __builtin_sqrtf __builtin_fma __builtin_fmaf __builtin_add_overflow_p __builtin_sub_overflow_p __builtin_mul_overflow_p __builtin_sadd_overflow __builtin_saddl_overflow __builtin_saddll_overflow __builtin_uadd_overflow __builtin_uaddl_overflow __builtin_uaddll_overflow __builtin_ssub_overflow __builtin_ssubl_overflow __builtin_ssubll_overflow __builtin_usub_overflow __builtin_usubl_overflow __builtin_usubll_overflow __builtin_smul_overflow __builtin_smull_overflow __builtin_smulll_overflow __builtin_umul_overflow __builtin_umull_overflow __builtin_umulll_overflow __atomic_add_fetch __atomic_sub_fetch __atomic_and_fetch __atomic_or_fetch __atomic_xor_fetch __atomic_nand_fetch __atomic_fetch_nand __sync_bool_compare_and_swap __sync_val_compare_and_swap __sync_synchronize __sync_lock_test_and_set __sync_lock_release".split())
+                      name=builtin[1]
+                      # Never output an arbitrary private identifier. Verify
+                      # additional exact spellings against public inputs only.
+                      verified=name in public
+                      if not verified and re.fullmatch(r"(?:__builtin_|__atomic_|__sync_)[a-zA-Z0-9_]{1,100}",name):
+                          gcc_headers=Path(subprocess.check_output(["gcc","-print-file-name=include"],text=True).strip())
+                          for public_path in (Path("mrustc/src/trans/codegen_c.cpp"),gcc_headers,Path("/usr/include")):
+                              try:
+                                  check=subprocess.run(["grep","-r","-l","-F","-w","--",name,str(public_path)],
+                                                       stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=20)
+                                  if check.returncode==0:
+                                      verified=True
+                                      break
+                              except subprocess.TimeoutExpired:
+                                  pass
+                      print("NATIVE_UNSUPPORTED_BUILTIN="+(name if verified else "other"),flush=True)
+
+                  # Match diagnostic templates, not interpolated private
+                  # values. Include both frontend and backend sources and
+                  # report only immutable component/path IDs and line numbers.
+                  # Short fixed fragments (e.g. "unknown ...") are useful when
+                  # the previous long-literal matcher reports no site.
+                  import hashlib
+                  components={"syntax":Path("mini-c-compat/crates/syntax/src"),
+                              "sema":Path("mini-c-compat/crates/sema/src"),
+                              "cpp":Path("mini-c-compat/crates/preprocess/src"),
+                              "checker":Path("mini-c-compat/crates/cli/src"),
+                              "clif":Path("mini-c-compat/crates/cranelift/src"),
+                              "native":Path("compiler/tools/mini-c-driver/src"),
+                              "ir":Path("compiler/crates/ir/src"),
+                              "opt":Path("compiler/crates/opt/src"),
+                              "backend":Path("compiler/crates/backend/src"),
+                              "x86":Path("compiler/crates/backend-x86/src")}
+                  reports={"NATIVE":msg if rc else "",
+                           "CLIF":cmsg if clif.is_file() and crc else "",
+                           "CHECKER":checked_msg}
+                  for label, report in reports.items():
+                      m=re.search(r"layout bytes=(\d+) align=(\d+) depth=(\d+) records=(\d+) arrays=(\d+) pointers=(\d+) floats=(\d+) integers=(\d+) bitfields=(\d+) qualified=(\d+) other=(\d+)",report)
+                      if m:
+                          print(label+"_AGGREGATE_LAYOUT="+",".join(m.groups()),flush=True)
+                  hits={label:[] for label in reports}
+                  for component,directory in components.items():
+                      for path in directory.rglob("*.rs"):
+                          rel=str(path.relative_to(directory))
+                          fid=hashlib.sha256(rel.encode()).hexdigest()[:12]
+                          for line_no,line in enumerate(path.read_text(errors="replace").splitlines(),1):
+                              for lit in re.findall(r'"((?:\\.|[^"\\])*)"',line):
+                                  parts=re.split(r"\{[^{}]*\}",lit)
+                                  fixed=[p for p in parts if len(p.strip())>=4]
+                                  score=sum(len(p) for p in fixed)
+                                  if score<12 or not any(c.isalpha() for p in fixed for c in p):
+                                      continue
+                                  for label,report in reports.items():
+                                      if not report:continue
+                                      # Enforce ordering within one diagnostic line.
+                                      for row in report.splitlines()[:24]:
+                                          pos=0
+                                          for part in fixed:
+                                              at=row.find(part,pos)
+                                              if at<0:break
+                                              pos=at+len(part)
+                                          else:
+                                              hits[label].append((score,component,fid,line_no))
+                                              break
+                  for label,matches in hits.items():
+                      if not reports[label]:continue
+                      for score,component,fid,line_no in sorted(set(matches),reverse=True)[:12]:
+                          print(f"{label}_DIAGNOSTIC_SITE={component}:{fid}:{line_no} MATCH_LENGTH={score}",flush=True)
+                      print(f"{label}_MESSAGE_BYTES="+str(len(reports[label].encode())),flush=True)
+                      # Classify error envelopes without printing paths,
+                      # messages, source tokens or captured private text.
+                      for tag,pattern in {
+                          "coded":r"error\[[A-Z][0-9]{4}\]",
+                          "io":r"No such file or directory|Permission denied|os error",
+                          "resource":r"out of memory|allocat(?:ion|e)|stack overflow|too large|exceeds|killed",
+                          "panic":r"panicked|internal compiler error",
+                          "unknown_name":r"unknown (?:name|identifier|symbol|function|local|global)|undeclared",
+                          "conversion":r"convert|conversion|incompatible|mismatch",
+                          "linkage":r"linkage|redeclara|definition|duplicate",
+                          "lowering":r"lowering|not supported|unsupported|not implemented",
+                      }.items():
+                          if re.search(pattern,reports[label],re.I):
+                              print(f"{label}_ENVELOPE={tag}",flush=True)
+
+                  # Check public headers independently using the same native driver.
+                  # These contain no private source; only stable categories are reported.
+                  if i==0:
+                      for header in ("stddef.h","stdint.h","stdatomic.h","stdlib.h"):
+                          fixture=tmp/"public-header.c"
+                          fixture.write_text("#include <"+header+">\nint bootstrap_header_probe(void){return 42;}\n")
+                          result=attempt([str(driver),str(fixture),"--emit","obj","-o",str(tmp/"header.o")],tmp/"header.log",60)
+                          raw=(tmp/"header.log").read_text(errors="replace").split("\nusage:",1)[0]
+                          print("PUBLIC_HEADER="+header+" EXIT="+str(result)+" DIAG_IDS="+",".join(sorted(set(re.findall(r'\b[PLST][0-9]{4}\b',raw)))))
+                          # Only isolated public fixtures: their diagnostics may be printed.
+                          for line in raw.splitlines()[:3]:
+                              print("PUBLIC_HEADER_DIAG="+line[:300],flush=True)
+                      for label,source in (
+                          ("TLS_UNUSED_EXTERN", "extern __thread int value; int f(void){return 42;}"),
+                          ("TLS_DEFINED", "__thread int value=7; int f(void){return ++value;}"),
+                          ("TLS_REFERENCED_EXTERN", "extern __thread int value; int f(void){return ++value;}"),
+                          ("TLS_C11", "static _Thread_local int value; int f(void){return ++value;}"),
+                      ):
+                          fixture=tmp/"public-tls.c"
+                          fixture.write_text(source)
+                          result=attempt([str(driver),str(fixture),"--emit","obj","-o",str(tmp/"tls.o")],tmp/"tls.log",60)
+                          print("PUBLIC_"+label+"_EXIT="+str(result),flush=True)
+                          for line in (tmp/"tls.log").read_text(errors="replace").splitlines()[:3]:
+                              print("PUBLIC_TLS_DIAG="+line[:300],flush=True)
+                      fixture=tmp/"public-layout.c"
+                      fixture.write_text("typedef struct { long long a __attribute__((aligned(__alignof__(long long)))); long double b __attribute__((aligned(__alignof__(long double)))); } Max;\nunsigned long layout_size(void){return sizeof(Max);}\n")
+                      harness=tmp/"public-harness.c"
+                      harness.write_text("extern unsigned long layout_size(void); int main(void){return layout_size()!=32;}\n")
+                      for name,cmd in [("gcc",["gcc","-c",str(fixture),"-o",str(tmp/"layout.o")]),("native",[str(driver),str(fixture),"--emit","obj","-o",str(tmp/"layout.o")])]:
+                          (tmp/"layout.o").unlink(missing_ok=True)
+                          result=attempt(cmd,tmp/"layout.log",60)
+                          print("PUBLIC_LAYOUT_"+name.upper()+"_COMPILE_EXIT="+str(result),flush=True)
+                          if result==0:
+                              link=attempt(["gcc",str(harness),str(tmp/"layout.o"),"-o",str(tmp/"layout")],tmp/"layout-link.log",60)
+                              print("PUBLIC_LAYOUT_"+name.upper()+"_LINK_EXIT="+str(link),flush=True)
+                              if link==0:
+                                  print("PUBLIC_LAYOUT_"+name.upper()+"_EXEC_EXIT="+str(attempt([str(tmp/"layout")],tmp/"layout-exec.log",10)),flush=True)
+                          else:
+                              for line in (tmp/"layout.log").read_text(errors="replace").splitlines()[:3]:
+                                  print("PUBLIC_LAYOUT_DIAG="+line[:300],flush=True)
+                  # The native bridge's errors need not carry a parser ID.
+                  # Export only fixed public attribute names and diagnostic classes.
+                  attr=re.search(r"unsupported GNU symbol attribute '([^'\n]+)'",msg)
+                  if attr:
+                      public=set("aligned packed section used unused weak visibility alias constructor destructor always_inline noinline cold hot noreturn returns_twice malloc format nonnull leaf nothrow access alloc_size alloc_align transparent_union vector_size mode may_alias deprecated externally_visible retain fallthrough cleanup sentinel warning error tls_model".split())
+                      name=attr[1].strip("_")
+                      print("NATIVE_UNSUPPORTED_GNU_ATTR="+(name if name in public else "other"),flush=True)
+                  for tag,phrase in {
+                      "non_natural_alignment":"non-natural declarator alignment",
+                      "alignment_layout":"aligned declarator requires complete layout",
+                      "alignment_function":"function alignment requires backend support",
+                      "atomic_duplicate":"duplicate C11 _Atomic qualification",
+                      "atomic_object_layout":"C11 _Atomic requires supported scalar or one-byte aggregate layout",
+                      "atomic_incomplete_scalar":"C11 _Atomic requires complete scalar storage",
+                      "atomic_natural_alignment":"C11 _Atomic requires naturally aligned storage",
+                      "atomic_width_alignment":"unsupported C11 _Atomic width or alignment",
+                      "atomic_aggregate_use":"atomic aggregate storage or executable use requires backend support",
+                      "atomic_aggregate_member":"member access of atomic aggregate is unsupported",
+                      "atomic_cast":"C11 _Atomic type is unsupported in casts",
+                      "atomic_native_scalar":"C11 _Atomic source requires a native LP64 qualified scalar",
+                      "atomic_scalar_representation":"unsupported C11 atomic scalar representation",
+                      "atomic_native_alignment":"C11 _Atomic requires naturally aligned 1/2/4/8-byte storage",
+                      "atomic_pointer_target":"GNU atomics require a checked 64-bit pointer target",
+                      "atomic_bitwise":"atomic bitwise fetch requires an integer object",
+                      "atomic_width":"unsupported atomic scalar width",
+                      "atomic_builtin_layout":"atomic object requires a naturally aligned 8/16/32/64-bit scalar",
+                      "atomic_expected_pointer":"atomic compare-exchange expected pointer requires matching writable scalar type",
+                      "atomic_pointer_offset":"atomic pointer fetch requires integer byte offset",
+                      "atomic_weak":"atomic compare-exchange weak flag must be 0 or 1",
+                      "atomic_order_constant":"requires an integer constant expression",
+                      "atomic_effect_type":"effect-only GNU atomic builtin has non-void result",
+                      "atomic_compare_type":"atomic compare-exchange result must have C _Bool type",
+                      "annotation_size":"GNU annotated source too large",
+                      "annotation_count":"too many GNU annotations",
+                      "annotation_mixed":"mixed GNU advisory and symbol binding",
+                      "annotation_orphan":"GNU annotation not attached",
+                      "annotation_ambiguous":"ambiguous GNU annotation span",
+                      "tls_definition":"TLS address",
+                      "expected_type":"expected type",
+                      "statement_transfer":"checked statement expression unexpectedly terminated",
+                      "missing_return":"might fall through without returning",
+                      "frame_slot":"frame slot",
+                      "unsupported_storage":"unsupported local storage class",
+                  }.items():
+                      if phrase in msg:
+                          print("NATIVE_DETAIL="+tag,flush=True)
+                  # Inspect syntax mismatches from both drivers and the
+                  # checker, retaining only public tokens or coarse categories.
+                  def public_token(token):
+                      punctuation=set("(){}[];,:.*&+-/%<>!=~^|?")
+                      keywords=set("auto break case char const continue default do double else enum extern float for goto if inline int long register restrict return short signed sizeof static struct switch typedef union unsigned void volatile while _Atomic _Alignas _Alignof _Bool _Complex _Generic _Noreturn _Static_assert _Thread_local asm __asm __asm__ __attribute __attribute__ __extension__ __typeof__ __typeof __auto_type __int128 __alignof__ __label__".split())
+                      if token in punctuation or token in keywords or token in {"...","->","++","--","&&","||","<<",">>","==","!=","<=",">="}:
+                          return token
+                      if re.fullmatch(r"[0-9][A-Za-z_0-9.]*",token):return "number"
+                      if token.startswith('"'):return "string"
+                      if token.startswith("'"):return "character"
+                      if re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*",token):
+                          if token.startswith("__"):
+                              for public_path in (Path("mrustc/src/trans/codegen_c.cpp"),Path(subprocess.check_output(["gcc","-print-file-name=include"],text=True).strip()),Path("/usr/include")):
+                                  try:
+                                      check=subprocess.run(["grep","-r","-l","-F","-w","--",token,str(public_path)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
+                                      if check.returncode==0:return token
+                                  except subprocess.TimeoutExpired:pass
+                              return "reserved-identifier"
+                          return "identifier"
+                      return "other"
+                  for label,report in reports.items():
+                      # Emit only fixed checked AST variant and type names, never
+                      # the debug representation (which can contain private C).
+                      match=re.search(r"Mini-C TypeId lowering does not support\s+([A-Za-z][A-Za-z0-9_]*)",report)
+                      if match:
+                          allowed_kinds={"Literal","FloatLiteral","EnumConstant","Name","Convert","Load","ArrayDecay","Unary","Binary","Call","Assign","CompoundAssign","Update","Initializer","SparseInitializer","DeepInitializer","Member","BitFieldMember","CompoundLiteral","StaticCompoundLiteral","StatementExpression","BuiltinAtomic","BuiltinBitCount","BuiltinByteSwap","BuiltinCtz","BuiltinIsNan","BuiltinIsInfSign","StringLiteral","Comma","Conditional","CheckedExpr"}
+                          print(f"{label}_LOWERING_KIND="+(match[1] if match[1] in allowed_kinds else "other"),flush=True)
+                          types={"Void","Integer","Floating","Pointer","Struct","Union","Array","VariableArray","TagRef","Function","VariadicFunction","UnprototypedFunction","Qualified","Volatile","Atomic"}
+                          for ty in sorted(set(re.findall(r"\bty:\s*([A-Za-z][A-Za-z0-9_]*)",report))&types):
+                              print(f"{label}_LOWERING_TYPE={ty}",flush=True)
+                      for reason in ("not an integer constant expression", "signed integer overflow in constant expression", "integer constant expression divides by zero or overflows", "arithmetic requires an integer type", "shift count out of range in constant expression"):
+                          if "initializer is not a valid integer constant expression: "+reason in report:
+                              print(f"{label}_STATIC_INTEGER_REASON={reason}",flush=True)
+                      for category, diagnostic in (("zero","array bound must be positive: zero-length array"),
+                                                   ("negative","array bound must be positive: negative array bound")):
+                          if diagnostic in report:
+                              print(f"{label}_ARRAY_BOUND={category}",flush=True)
+                      for expected,found in list(dict.fromkeys(re.findall(r"expected '([^'\n]*)', found '([^'\n]*)'",report)))[:8]:
+                          print(f"{label}_SYNTAX_EXPECTED={public_token(expected)} FOUND={public_token(found)}",flush=True)
+                  if i==0 and checked_rc!=0:
+                      # Get exact token location using the checker, not the
+                      # Cranelift lowering path which can stop before parsing
+                      # the offending declaration. Raw source stays private.
+                      pre=tmp/"checker-preprocessed.c"
+                      with pre.open("wb") as dst,(tmp/"checker-cpp.log").open("wb") as err:
+                          pp=subprocess.run(["gcc","-std=gnu11","-E","-P",str(src)],stdout=dst,stderr=err,timeout=180)
+                      if pp.returncode==0:
+                          rr=attempt([str(checker),"check","--cpp=none","-std=gnu11","--max-errors=1",str(pre)],tmp/"checker-raw.log",180)
+                          raw=(tmp/"checker-raw.log").read_text(errors="replace")
+                          loc=re.search(r":(\d+):(\d+): error(?:\[([A-Z][0-9]{4})\])?:",raw)
+                          print(f"CHECKER_RAW_EXIT={rr} LOCATED={int(loc is not None)}",flush=True)
+                          if loc:
+                              import itertools
+                              ln,col=map(int,loc.groups()[:2])
+                              with pre.open(errors="replace") as f:
+                                  row=next(itertools.islice(f,ln-1,ln),"")
+                              tokens=list(re.finditer(r'"(?:\\.|[^"\\])*"|[A-Za-z_][A-Za-z_0-9]*|[0-9][A-Za-z_0-9.]*|[^\s]',row))
+                              k=next((j for j,t in enumerate(tokens) if t.end()>=col),None)
+                              if k is not None:
+                                  print("CHECKER_SYNTAX_CONTEXT="+",".join(public_token(t.group()) for t in tokens[max(0,k-3):k+4]),flush=True)
+                  # Emit only enumerated syntax tokens, never source identifiers or literals.
+                  allowed = {";",",","(",")","{","}","[","]","*","=","...",":","__attribute__","__aligned__","__alignof__","__extension__","__asm__","__typeof__","typeof","_Atomic","_Alignas","_Alignof","_Static_assert","__atomic_load_n","__atomic_store_n","__int128","__float128","__builtin_va_list","__restrict","__restrict__","volatile","const","struct","union","enum","typedef","inline","int","char","void","long","short","unsigned","signed","float","double"}
+                  m = re.search(r"expected '([^'\n]*)', found '([^'\n]*)'", msg)
+                  if m:
+                      print("TOKEN_EXPECTED="+(m[1] if m[1] in allowed else "other"),flush=True)
+                      print("TOKEN_FOUND="+(m[2] if m[2] in allowed else "other"),flush=True)
+                  elif "found end of input" in msg:
+                      print("TOKEN_FOUND=eof",flush=True)
+                  # Public header families and fixed diagnostic phrases only.
+                  for tag,pattern in {"stdatomic":r"\bstdatomic\.h\b","stddef":r"\bstddef\.h\b","stdint":r"\bstdint\.h\b","stdlib":r"\bstdlib\.h\b","atomic_type":r"atomic type|_Atomic","gnu_attribute":r"__attribute__|__aligned__","unsupported_type":r"unsupported (?:source |scalar |C )?type|type[^\n]{0,40}unsupported","unsupported_builtin":r"unsupported (?:compiler )?builtin","unsupported_declaration":r"unsupported declaration","unsupported_argument":r"unsupported (?:call )?argument","unsupported_parameter":r"unsupported (?:formal )?parameter","unsupported_global":r"unsupported global","unsupported_record":r"unsupported (?:record|aggregate)","unsupported_op":r"unsupported (?:operator|opcode|operation)","unknown_type":r"unknown type|unknown typedef"}.items():
+                      if re.search(pattern,msg,re.I):print("DIAG_TAG="+tag,flush=True)
+                  codes=sorted(set(re.findall(r'\b[PLST][0-9]{4}\b',msg)))
+                  cats={"preprocessor":r"preprocess", "atomic":r"atomic", "syntax":r"syntax|parse|unexpected token", "type":r"type|semantic", "unsupported":r"unsupported|not implemented", "abi":r"abi|calling convention", "panic":r"panicked|segmentation fault"}
+                  print(f"MINIC_SAMPLE={i} GCC_EXIT={gcc} NATIVE_EXIT={rc} ELF={int(out.is_file() and out.open('rb').read(4)==bytes([127,69,76,70]))}")
+                  print("MINIC_DIAG_IDS="+",".join(codes))
+                  print("MINIC_DIAG_CATEGORIES="+",".join(k for k,v in cats.items() if re.search(v,msg,re.I)))
+                  failures+=int(rc!=0 or not out.is_file() or gcc!=0)
+              raise SystemExit(int(failures!=0))
+          PY
+
+      - name: Enforce focused regression gate
+        if: always()
+        run: test "${{ steps.focused.outcome }}" = success
+
+  native-edg:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 145
+    steps:
+      - name: Checkout compiler-ci smoke fixtures
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Checkout existing Cranelift probe scripts
+        uses: actions/checkout@v4
+        with:
+          ref: 811056e50c7bf18bddaaa3f0c846736fd8e534d5
+          persist-credentials: false
+
+      - name: Checkout compiler using existing read-only deploy key
+        uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          # Test the merged source-verified TypeId adapter (not the old mixed-global
+          # branch) without changing compiler production history.
+          # Manual dispatch can still select any explicit source_ref.
+          ref: 7cd130e3a93ba2e4b1c4fa34dfc65b5e97271e7c
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+
+      - name: Resolve exact frontend source pins from checked-out compiler
+        id: frontend-pins
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          from pathlib import Path
+          import re
+          import tomllib
+
+          with Path("compiler/crates/driver/Cargo.toml").open("rb") as f:
+              driver = tomllib.load(f)["dependencies"]
+          with Path("compiler/tools/mini-c-driver/Cargo.toml").open("rb") as f:
+              mini = tomllib.load(f)["dependencies"]
+          # The Mini-C syntax/sema crates moved into a separate workspace.
+          # The main driver preprocessor may use a DIFFERENT pinned revision.
+          def pin(deps, crate, repo):
+              dep = deps[crate]
+              assert dep["git"] == f"ssh://git@github.com/bingordo/{repo}.git"
+              sha = dep["rev"]
+              assert re.fullmatch(r"[0-9a-f]{40}", sha), (crate, sha)
+              return sha
+          oberon = pin(driver, "oberon-front-ir", "oberon")
+          preprocessor = pin(driver, "mini-c-preprocess", "mini-c")
+          syntax = pin(mini, "mini-c-syntax", "mini-c")
+          sema = pin(mini, "mini-c-sema", "mini-c")
+          assert syntax == sema, "Mini-C syntax/sema must use one source revision"
+          assert driver["mini-c-preprocess"]["features"] == ["internal-rcc"]
+          print(f"oberon_sha={oberon}")
+          print(f"mini_c_frontend_sha={syntax}")
+          print(f"mini_c_preprocess_sha={preprocessor}")
+          PY
+
+      - name: Checkout pinned Oberon frontend source
+        uses: actions/checkout@v4
+        with:
+          repository: bingordo/oberon
+          ref: ${{ steps.frontend-pins.outputs.oberon_sha }}
+          path: oberon
+          persist-credentials: false
+
+      - name: Checkout pinned Mini-C frontend source
+        uses: actions/checkout@v4
+        with:
+          repository: bingordo/mini-c
+          ref: ${{ steps.frontend-pins.outputs.mini_c_preprocess_sha }}
+          path: mini-c
+          persist-credentials: false
+      - name: Checkout compiler-pinned Mini-C for generated-C compatibility audit
+        uses: actions/checkout@v4
+        with:
+          repository: bingordo/mini-c
+          # Use precisely the grammar and checker revision required by the
+          # bootstrapped driver rather than a historical parser snapshot.
+          ref: ${{ steps.frontend-pins.outputs.mini_c_frontend_sha }}
+          path: mini-c-compat
+          persist-credentials: false
+      - name: Checkout pinned mrustc
+        uses: actions/checkout@v4
+        with:
+          repository: thepowersgang/mrustc
+          ref: bd11a1a17d3f548e90c710dc247785073fdc8d28
+          path: mrustc
+          persist-credentials: false
+
+      - name: Identify mrustc cache revision
+        id: mrustc-revision
+        shell: bash
+        run: echo "sha=$(git -C mrustc rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Apply temporary mrustc proc-macro hygiene compatibility patch
+        shell: bash
+        working-directory: mrustc
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("src/ident.cpp")
+          text = path.read_text()
+          old = """bool Ident::Hygiene::is_visible(const Hygiene& src) const
+          {
+              // HACK: Disable hygiene for now
+              //return true;
+          """
+          new = """bool Ident::Hygiene::is_visible(const Hygiene& src) const
+          {
+              // TEMPORARY BOOTSTRAP WORKAROUND: the pinned proc-macro bridge
+              // drops identifier hygiene when serializing TokenTree::Ident.
+              // Accept all contexts for this isolated bootstrap experiment.
+              return true;
+          """
+          if old not in text:
+              raise SystemExit("mrustc hygiene patch anchor changed")
+          path.write_text(text.replace(old, new, 1))
+          PY
+          grep -A5 -F 'bool Ident::Hygiene::is_visible' src/ident.cpp
+
+
+      - name: Restore prebuilt mrustc and Rust 1.90 libraries
+        id: mrustc-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            mrustc/bin
+            mrustc/output-1.90.0
+          key: mrustc-bootstrap-hygiene-v2-${{ runner.os }}-ubuntu2404-rust190-${{ steps.mrustc-revision.outputs.sha }}
+          restore-keys: |
+            mrustc-bootstrap-v1-${{ runner.os }}-ubuntu2404-rust190-${{ steps.mrustc-revision.outputs.sha }}
+
+      - name: Install mrustc build dependencies when the toolchain needs building
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ steps.mrustc-cache.outputs.cache-hit }}" == "true" ]] &&
+             [[ -x mrustc/bin/mrustc ]] &&
+             [[ -x mrustc/bin/minicargo ]] &&
+             [[ -f mrustc/output-1.90.0/libcore.rlib ]]; then
+            echo "Cached mrustc is complete; skipping apt install." >> "$GITHUB_STEP_SUMMARY"
+          else
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends build-essential zlib1g-dev pkg-config cmake curl python3 libssl-dev
+          fi
+          # GCC and Cargo are required even when mrustc itself came from cache.
+          command -v gcc
+          command -v cargo
+          command -v python3
+
+      - name: Record reproducibility inputs and target crates
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Compiler SHA: $(git -C compiler rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+          echo "mrustc SHA: $(git -C mrustc rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+          echo "Host: $(uname -m) / $(lsb_release -rs)" >> "$GITHUB_STEP_SUMMARY"
+          echo "Rust crate editions:" >> "$GITHUB_STEP_SUMMARY"
+          grep -Rh '^edition[[:space:]]*=' compiler/crates/*/Cargo.toml | sort | uniq -c >> "$GITHUB_STEP_SUMMARY"
+          echo "First target: compiler-ir (no frontend dependency); then compiler-opt, backend, driver." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build mrustc and matching Rust 1.90 libraries
+        id: toolchain
+        shell: bash
+        working-directory: mrustc
+        env:
+          RUSTC_VERSION: '1.90.0'
+          MRUSTC_TARGET_VER: '1.90'
+          OUTDIR_SUF: '-1.90.0'
+          PARLEVEL: '2'
+        run: |
+          set -euo pipefail
+          if [[ -f output-1.90.0/libcore.rlib ]] && \
+             [[ -f output-1.90.0/libproc_macro.rlib ]] && \
+             [[ -x bin/minicargo ]]; then
+            # Reuse the compatible Rust 1.90 libraries from the v1 cache,
+            # but rebuild the C++ mrustc executable with the hygiene patch.
+            echo "Reusing prebuilt Rust 1.90 libraries; rebuilding patched mrustc only" >> "$GITHUB_STEP_SUMMARY"
+            timeout --signal=TERM --kill-after=10s 20m make -j2
+          else
+            # No compatible library cache: perform a full toolchain build.
+            timeout --signal=TERM --kill-after=10s 20m make -j2
+            timeout --signal=TERM --kill-after=10s 10m make RUSTCSRC
+            timeout --signal=TERM --kill-after=10s 55m make -f minicargo.mk LIBS
+          fi
+          test -x bin/mrustc
+          test -x bin/minicargo
+          test -f output-1.90.0/libcore.rlib
+          test -f output-1.90.0/libproc_macro.rlib
+
+      - name: Cache validated mrustc toolchain
+        if: success() && steps.mrustc-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            mrustc/bin
+            mrustc/output-1.90.0
+          key: mrustc-bootstrap-hygiene-v2-${{ runner.os }}-ubuntu2404-rust190-${{ steps.mrustc-revision.outputs.sha }}
+
+      - name: Snapshot C files before translation
+        shell: bash
+        run: |
+          find mrustc -type f -name '*.c' -printf '%P\n' | LC_ALL=C sort > "$RUNNER_TEMP/mrustc-c-before.txt"
+
+      - name: Attempt compiler-ir Rust-to-C emission
+        id: translate
+        shell: bash
+        working-directory: mrustc
+        env:
+          RUSTC_VERSION: '1.90.0'
+          MRUSTC_TARGET_VER: '1.90'
+          OUTDIR_SUF: '-1.90.0'
+          PARLEVEL: '2'
+          CC: gcc
+        run: |
+          set -euo pipefail
+          # This is deliberately a bounded first-crate feasibility probe, not
+          # an assertion that the full Cargo workspace is supported.
+          set +e
+          # minicargo's positional argument is the crate DIRECTORY, not Cargo.toml.
+          # Share one fresh per-run directory across all compiler crate probes.
+          # minicargo can now reuse compiler-ir and other completed dependencies.
+          # Do not persist private generated C/rlibs in public Actions caches.
+          timeout --signal=TERM --kill-after=10s 20m bin/minicargo \
+            -L output-1.90.0 -o output-compiler-bootstrap \
+            ../compiler/crates/ir > "$RUNNER_TEMP/mrustc-probe.log" 2>&1
+          rc=$?
+          set -e
+          echo "mrustc/minicargo exit code: $rc" >> "$GITHUB_STEP_SUMMARY"
+          find . -type f -name '*.c' -printf '%P\n' | LC_ALL=C sort > "$RUNNER_TEMP/mrustc-c-after.txt"
+          # Before-snapshot is relative to mrustc/; after-snapshot is also
+          # relative to mrustc/, avoiding false differences from prefix changes.
+          comm -13 "$RUNNER_TEMP/mrustc-c-before.txt" "$RUNNER_TEMP/mrustc-c-after.txt" > "$RUNNER_TEMP/mrustc-c-new.txt"
+          echo "New C files from attempted translation: $(wc -l < "$RUNNER_TEMP/mrustc-c-new.txt")" >> "$GITHUB_STEP_SUMMARY"
+          echo "All C files (includes prebuilt Rust stdlib): $(wc -l < "$RUNNER_TEMP/mrustc-c-after.txt")" >> "$GITHUB_STEP_SUMMARY"
+          # Do not print private compiler source or raw diagnostics into public CI.
+          python3 - "$RUNNER_TEMP/mrustc-probe.log" "$GITHUB_STEP_SUMMARY" <<'PY'
+          import pathlib, re, sys
+          log = pathlib.Path(sys.argv[1]).read_text(errors="replace")
+          categories = {
+              "manifest or dependency resolution": r"failed to (load|parse|select|resolve)|dependency|manifest",
+              "missing files or paths": r"No such file|not found|cannot open",
+              "unsupported Rust feature": r"unsupported|not implemented|unimplemented|TODO",
+              "type or parsing error": r"parse error|type error|error:|ERROR:",
+              "compiler crash": r"SIGSEGV|segmentation fault|panic|assertion failed",
+              "GCC diagnostic": r"gcc: error|fatal error:|compilation terminated",
+          }
+          print("Diagnostic categories (counts; non-exclusive):", file=open(sys.argv[2], "a"))
+          with open(sys.argv[2], "a") as out:
+              for name, pattern in categories.items():
+                  print(f"- {name}: {len(re.findall(pattern, log, re.I))}", file=out)
+          PY
+          echo "Target translation must succeed before GCC syntax and object tests run." >> "$GITHUB_STEP_SUMMARY"
+          if (( rc != 0 )); then
+            # Only show a bounded, non-source-bearing summary here. Private
+            # diagnostics remain in the runner temp log.
+            echo "minicargo failed; inspect diagnostic categories above." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "probe_exit=$rc" >> "$GITHUB_OUTPUT"
+          # A nonzero exit is a real failed acceptance gate, not a green probe.
+          exit "$rc"
+
+      - name: Generate small real mrustc compiler-ir executable C as reduction seed
+        if: always() && steps.translate.outcome == 'success'
+        shell: bash
+        working-directory: mrustc
+        env:
+          RUSTC_VERSION: '1.90.0'
+          MRUSTC_TARGET_VER: '1.90'
+          OUTDIR_SUF: '-1.90.0'
+          PARLEVEL: '2'
+          CC: gcc
+        run: |
+          set -euo pipefail
+          timeout --signal=TERM --kill-after=10s 15m bin/minicargo \
+            -L output-1.90.0 -o output-compiler-bootstrap \
+            ../bootstrap/mrustc-gcc-smoke > "$RUNNER_TEMP/mrustc-small-smoke.log" 2>&1
+          # The compiler-ir library alone emits a 65+ MB file. This
+          # source-owned public executable smoke emits a much smaller C unit
+          # without compiling the unrelated optimizer, backends, or driver.
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          from pathlib import Path
+          units=[p.stat().st_size for p in Path("output-compiler-bootstrap").rglob("*.c") if p.is_file() and p.stat().st_size]
+          assert len(units) >= 2, "expected library C plus executable C"
+          print("Generated-C unit count:", len(units))
+          print("Smallest generated-C bytes:", min(units))
+          assert min(units) < 1024*1024, "missing <1MiB executable seed"
+          PY
+
+
+
+      - name: Checkout native EDG audit scripts
+        uses: actions/checkout@v4
+        with:
+          ref: b054bc0b84cb82bc4c05f2997cd0c84e3f9cb2aa
+          path: native-edg-scripts
+          persist-credentials: false
+      - name: Install native EDG audit scripts
+        run: cp -a native-edg-scripts/bootstrap/. bootstrap/
+      - name: Checkout pinned EDG callable frontend source for C compatibility audit
+        if: always() && steps.translate.outcome == 'success'
+        uses: actions/checkout@v4
+        with:
+          repository: bingundu/edgcpp
+          ref: b195677be8b9b56c8337afad6be8064d21a54082
+          path: edgcpp
+          persist-credentials: false
+
+      - name: Resolve native EDG Rust bridge revision from checked-out compiler
+        id: native-edg-pin
+        if: always() && steps.translate.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import re
+          import tomllib
+          with open("compiler/tools/edg-driver/Cargo.toml", "rb") as f:
+              dependencies = tomllib.load(f)["dependencies"]
+          dep = dependencies["edgcpp"]
+          assert dep["git"] == "https://github.com/bingordo/edgcpp-rust.git"
+          rev = dep["rev"]
+          assert re.fullmatch(r"[0-9a-f]{40}", rev), "invalid source-pinned EDG bridge"
+          print("sha=" + rev)
+          PY
+
+      - name: Checkout compiler-pinned EDG Rust bridge for C compatibility audit
+        if: always() && steps.native-edg-pin.outcome == 'success'
+        uses: actions/checkout@v4
+        with:
+          repository: bingordo/edgcpp-rust
+          ref: ${{ steps.native-edg-pin.outputs.sha }}
+          path: edgcpp-rust
+          persist-credentials: false
+
+      - name: Restore distro C-Reduce/GDB binary package downloads
+        # Cache ONLY public APT binary packages, never generated compiler C.
+        if: always() && steps.translate.outcome == 'success'
+        id: edg-apt-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/edg-debug-apt-cache
+          # Pinned EDG container digest determines the compatible distro/ABI.
+          key: edg-debug-apt-v1-linux-amd64-ci14b3948c
+
+      - name: Probe real mrustc C through EDG parse and native TypeId gates
+        if: always() && steps.translate.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Audit the real C already generated from compiler-ir and other
+          # crates even when the optional full driver GCC bootstrap fails.
+          # The original source C is not uploaded or published.
+          selection="$RUNNER_TEMP/mrustc-c-selections.txt"
+          if [[ ! -s "$selection" ]]; then
+            python3 bootstrap/probe-mrustc-c-dialect.py \
+              "$PWD/mrustc/output-compiler-bootstrap" "$selection"
+          fi
+          # Parse a small real mrustc TU first, not the 53+ MiB
+          # compiler-ir library that previously segfaulted in EDG.
+          # Keep the original large representative as a separate scale gate.
+          source=$(python3 - "$PWD/mrustc/output-compiler-bootstrap" <<'PY'
+          from pathlib import Path
+          import sys
+          files = [p for p in Path(sys.argv[1]).rglob("*.c") if p.is_file() and p.stat().st_size > 0]
+          if not files:
+              raise SystemExit("no real generated C files")
+          print(min(files, key=lambda p: (p.stat().st_size, str(p))))
+          PY
+          )
+          large_source=$(python3 - "$PWD/mrustc/output-compiler-bootstrap" <<'PY'
+          from pathlib import Path
+          import sys
+          files = [p for p in Path(sys.argv[1]).rglob("*.c") if p.is_file() and p.stat().st_size > 0]
+          print(max(files, key=lambda p: (p.stat().st_size, str(p))))
+          PY
+          )
+          test -f "$source" && test -f "$large_source"
+          case "$source" in "$PWD"/*) ;; *) echo "invalid small C sample path"; exit 1;; esac
+          case "$large_source" in "$PWD"/*) ;; *) echo "invalid large C sample path"; exit 1;; esac
+          relative="${source#"$PWD"/}"
+          large_relative="${large_source#"$PWD"/}"
+          echo "EDG generated-C audit small bytes=$(stat -c %s "$source") large bytes=$(stat -c %s "$large_source")" >> "$GITHUB_STEP_SUMMARY"
+          # C-Reduce is diagnostic-only, active for this draft PR or manual
+          # workflow_dispatch opt-in. Main bootstrap skips the reduction.
+          set +e
+          timeout --signal=TERM --kill-after=20s 30m docker run --rm \
+            --cap-add=SYS_PTRACE --security-opt seccomp=unconfined \
+            --entrypoint /bin/bash \
+            -v "$PWD:/workspace" \
+            -v "$RUNNER_TEMP:/audit-tmp" \
+            -e "AUDIT_SOURCE=/workspace/$relative" \
+            -e "AUDIT_LARGE_SOURCE=/workspace/$large_relative" \
+            -e "EDG_RUN_CREDUCE=0" \
+            ghcr.io/edgcpp/ci-runner@sha256:14b3948c2ce12cfa5472e5a6c468393d15426f3a67685cc35d830ea5db2acdf8 \
+            -euo pipefail /workspace/bootstrap/run-mrustc-edg-gap.sh \
+            > "$RUNNER_TEMP/mrustc-edg-audit.log" 2>&1
+          rc=$?
+          set -e
+          echo "EDG audit runner exit=$rc (diagnostic only)" | tee -a "$GITHUB_STEP_SUMMARY"
+          grep -E '^(EDG_GNU_ATTR_PARSE_[A-Z_]+_EXIT|EDG_C_(PARSE|TYPEID|LARGE_PARSE)_EXIT|EDG_C_(PARSE|LARGE_PARSE|LARGE_STACK64M_PARSE)_(CLASS|WALL_SECONDS|PEAK_RSS_KB)|EDG_C_LARGE_STACK64M_PARSE_EXIT|EDG_C_LARGE_STACK64M_RETRY|EDG_C_GDB_[A-Z0-9_]+|EDG_CREDUCE_[A-Z0-9_]+|EDG_C_SAMPLE_BYTES|EDG_C_LARGE_BYTES|EDG_C_TYPEID_[A-Z0-9_]+)=' "$RUNNER_TEMP/mrustc-edg-audit.log" | tee -a "$GITHUB_STEP_SUMMARY" || true
+          if ! grep -q '^EDG_C_PARSE_EXIT=' "$RUNNER_TEMP/mrustc-edg-audit.log"; then
+            echo 'EDG generated-C audit did not reach the parser (preflight/toolchain failure); no attribute/ABI compatibility result.' | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+          echo 'EDG audit diagnostic tail:'
+          python3 - "$RUNNER_TEMP/mrustc-edg-audit.log" <<'PY'
+          import re,sys
+          for line in open(sys.argv[1],errors="replace"):
+              loc=re.search(r"-->\s+([a-zA-Z0-9_./-]+\.rs:[0-9]+:[0-9]+)",line)
+              if loc: print("EDG_RUST_LOCATION="+loc.group(1))
+              if re.search(r"panicked at|error\[E[0-9]+\]|error:|assertion failed",line):
+                  m=re.search(r"error\[E[0-9]+\]|panicked at|assertion failed|error:",line)
+                  print("EDG_FAILURE_KIND="+m.group())
+                  loc=re.search(r"([a-zA-Z0-9_-]+\.rs):([0-9]+):([0-9]+)",line)
+                  if loc: print("EDG_FAILURE_SITE="+loc.group())
+          PY
+          find compiler edgcpp-rust -name atomic_storage.rs -print
+          echo 'Raw diagnostic log retained on runner only.'
+          # A missing toolchain or a tested unsupported C feature does not
+          # invalidate the established independent GCC bootstrap.
+          exit "$rc"
+ "$RUNNER_TEMP/mrustc-edg-audit.log"
 
       - name: Generate small real mrustc compiler-ir executable C as reduction seed
         if: always() && steps.translate.outcome == 'success'
@@ -1623,7 +4349,7 @@ jobs:
           rc=$?
           set -e
           echo "EDG audit runner exit=$rc (diagnostic only)" | tee -a "$GITHUB_STEP_SUMMARY"
-          grep -E '^(EDG_GNU_ATTR_PARSE_[A-Z_]+_EXIT|EDG_C_(PARSE|TYPEID|LARGE_PARSE)_EXIT|EDG_C_(PARSE|LARGE_PARSE|LARGE_STACK64M_PARSE)_(CLASS|WALL_SECONDS|PEAK_RSS_KB)|EDG_C_LARGE_STACK64M_PARSE_EXIT|EDG_C_LARGE_STACK64M_RETRY|EDG_C_GDB_[A-Z0-9_]+|EDG_CREDUCE_[A-Z0-9_]+|EDG_C_SAMPLE_BYTES|EDG_C_LARGE_BYTES)=' "$RUNNER_TEMP/mrustc-edg-audit.log" | tee -a "$GITHUB_STEP_SUMMARY" || true
+          grep -E '^(EDG_GNU_ATTR_PARSE_[A-Z_]+_EXIT|EDG_C_(PARSE|TYPEID|LARGE_PARSE)_EXIT|EDG_C_(PARSE|LARGE_PARSE|LARGE_STACK64M_PARSE)_(CLASS|WALL_SECONDS|PEAK_RSS_KB)|EDG_C_LARGE_STACK64M_PARSE_EXIT|EDG_C_LARGE_STACK64M_RETRY|EDG_C_GDB_[A-Z0-9_]+|EDG_CREDUCE_[A-Z0-9_]+|EDG_C_SAMPLE_BYTES|EDG_C_LARGE_BYTES|EDG_C_TYPEID_[A-Z0-9_]+)=' "$RUNNER_TEMP/mrustc-edg-audit.log" | tee -a "$GITHUB_STEP_SUMMARY" || true
           if ! grep -q '^EDG_C_PARSE_EXIT=' "$RUNNER_TEMP/mrustc-edg-audit.log"; then
             echo 'EDG generated-C audit did not reach the parser (preflight/toolchain failure); no attribute/ABI compatibility result.' | tee -a "$GITHUB_STEP_SUMMARY"
           fi
