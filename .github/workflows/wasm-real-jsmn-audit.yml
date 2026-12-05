@@ -189,6 +189,95 @@ jobs:
           name: jsmn-audit
           path: jsmn-audit.json
           if-no-files-found: warn
+      - name: Checkout unchanged upstream SHA-256 implementation
+        uses: actions/checkout@v4
+        with:
+          repository: B-Con/crypto-algorithms
+          ref: cfbde48414baacf51fc7c74f275190881f037d32
+          path: crypto-algorithms
+          persist-credentials: false
+      - name: Audit SHA-256 source against GCC and hashlib
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C crypto-algorithms rev-parse HEAD)" = cfbde48414baacf51fc7c74f275190881f037d32
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, subprocess
+          root = pathlib.Path.cwd()
+          work = root / "crypto-algorithms"
+          # Exercise both padding branches, full blocks and incremental input.
+          cases = [b"", b"abc"] + [b"a" * n for n in (55, 56, 63, 64, 65, 128)]
+          src = '#include "sha256.c"\nint probe(int c,int byte) {\n'
+          src += '  SHA256_CTX ctx; BYTE digest[32]; BYTE data[128]; int n=0; int j;\n'
+          src += '  if (byte<0 || byte>=32) return -1;\n'
+          src += '  sha256_init(&ctx);\n  switch(c) {\n'
+          for i, case in enumerate(cases):
+              src += f'    case {i}: n={len(case)}; break;\n'
+          src += '    default: return -1;\n  }\n'
+          src += '  for(j=0;j<n;j++) data[j]=97;\n'
+          src += '  if(c==1) { data[1]=98; data[2]=99; }\n'
+          src += '  sha256_update(&ctx,data,n/2);\n'
+          src += '  sha256_update(&ctx,data+n/2,n-n/2);\n'
+          src += '  sha256_final(&ctx,digest);\n  return digest[byte];\n}\n'
+          (work/"wasm_probe.c").write_text(src)
+          harness = '#include <stdio.h>\nint probe(int,int);\nint main(void) {'
+          harness += f'for(int c=0;c<{len(cases)};c++){{'
+          harness += 'for(int j=0;j<32;j++)printf("%02x",probe(c,j));puts("");}return 0;}\n'
+          (work/"wasm_oracle.c").write_text(harness)
+          subprocess.run(["gcc","-std=c11","-O2",str(work/"wasm_probe.c"),
+                          str(work/"wasm_oracle.c"),"-o",str(work/"wasm_oracle")],
+                         check=True,timeout=60)
+          expected = [hashlib.sha256(case).hexdigest() for case in cases]
+          gcc = subprocess.check_output([str(work/"wasm_oracle")],text=True,timeout=30).splitlines()
+          report = {"library":"B-Con/crypto-algorithms SHA-256",
+                    "revision":"cfbde48414baacf51fc7c74f275190881f037d32",
+                    "cases":len(cases),"gcc":"pass" if gcc==expected else "mismatch"}
+          fail = gcc!=expected
+          if not fail:
+              wasm=work/"wasm_probe.wasm"
+              out=subprocess.run([str(root/"compiler/target/debug/compiler"),
+                     str(work/"wasm_probe.c"),"--language","mini-c","--target","wasm32",
+                     "--emit","wasm","-o",str(wasm)],text=True,capture_output=True,timeout=120)
+              if out.returncode:
+                  report["wasm"]="compile_gap"
+                  report["diagnostic"]=out.stderr
+                  report["partial_artifact"]=wasm.exists()
+                  fail=wasm.exists() or out.returncode<0 or out.returncode>=128 or "panicked at" in out.stderr
+              else:
+                  js="""const fs=require('node:fs');
+          const e=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[1])),{}).exports;
+          for(let c=0;c<Number(process.argv[2]);c++){
+            let hex="";
+            for(let j=0;j<32;j++){
+              const b=e.probe(c,j);
+              if(b<0||b>255)throw new Error("digest byte out of range");
+              hex+=b.toString(16).padStart(2,"0");
+            }
+            console.log(hex);
+          }"""
+                  actual=subprocess.run(["node","-e",js,str(wasm),str(len(cases))],
+                             text=True,capture_output=True,timeout=30)
+                  fail=actual.returncode!=0 or actual.stdout.splitlines()!=expected
+                  report["wasm"]="runtime_error" if actual.returncode else "mismatch" if fail else "pass"
+                  report["diagnostic"]=actual.stderr
+                  if fail:
+                      report["expected"]=expected
+                      report["actual"]=actual.stdout
+          output=json.dumps(report,indent=2)
+          print(output)
+          (root/"sha256-audit.json").write_text(output+"\n")
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as log:
+              log.write("### Real library: SHA-256\n\nStatus: "+report.get("wasm","invalid_oracle")+"\n")
+          raise SystemExit(int(fail))
+          PY
+      - name: Preserve SHA-256 measured result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sha256-audit
+          path: sha256-audit.json
+          if-no-files-found: warn
       - name: Require checked enum and integer regression tests
         if: always()
         run: test "${{ steps.enum_regression.outcome }}" = success
