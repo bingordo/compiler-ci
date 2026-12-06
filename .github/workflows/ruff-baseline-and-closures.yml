@@ -1,0 +1,59 @@
+name: Ruff baseline and closure validation
+on:
+  push:
+    branches: [ci/ruff-cleanup-20261206]
+    paths: [.github/workflows/ruff-baseline-and-closures.yml]
+permissions:
+  contents: read
+jobs:
+  baseline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        sha: ['f5dc167579ef3dbbe4554fb0bb276851c0f16fcf', '6430df9a5db6387e8a96015b29101122e99417ab']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: ${{ matrix.sha }}
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - name: Reproduce generator result on exact revision
+        env:
+          EXPECTED: ${{ matrix.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          git rev-parse HEAD
+          python3 tools/regen_x86_forms.py --check
+          python3 tools/regen_x86_att_forms.py --check
+  closures:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: '452dc343e10e18a97efed39f11a60a3738aab3b0'
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - name: Validate closure repairs
+        env:
+          PYTHONPATH: tools
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 452dc343e10e18a97efed39f11a60a3738aab3b0
+          python3 -m venv "$RUNNER_TEMP/venv"
+          py="$RUNNER_TEMP/venv/bin/python"
+          "$py" -m pip install ruff==0.17.6 pytest z3-solver pyyaml
+          mapfile -t files < <(git diff-tree --no-commit-id --name-only -r HEAD)
+          "$py" -m compileall -q "${files[@]}"
+          "$py" -m ruff check --select B023 "${files[@]}"
+          for pattern in test_x86_operand_latencies.py test_riscv_route_matrix_oracle.py test_x7_ip2_physical_receipt_join.py test_x7_ip9_logic_dag_probe.py; do
+            "$py" -m pytest -q "tools/$pattern" 2>/dev/null || {
+              if [ -f "tools/$pattern" ]; then exit 1; fi
+              echo "No matching standalone test: $pattern"
+            }
+          done
