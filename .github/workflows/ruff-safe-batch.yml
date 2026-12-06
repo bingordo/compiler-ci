@@ -1,0 +1,50 @@
+name: Ruff safe fix batch
+on:
+  push:
+    branches: [ci/ruff-cleanup-20261206]
+    paths: [.github/workflows/ruff-safe-batch.yml]
+permissions:
+  contents: read
+jobs:
+  safe-fixes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: '595a57f0ae2fa7b9332ef5a17be991478ba2e362'
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: true
+      - name: Reproduce audited safe fixes and publish only the dedicated branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=595a57f0ae2fa7b9332ef5a17be991478ba2e362
+          branch=lint/ruff-safe-batch-20261206
+          test "$(git rev-parse HEAD)" = "$base"
+          python3 -m venv "$RUNNER_TEMP/ruff-venv"
+          "$RUNNER_TEMP/ruff-venv/bin/pip" install ruff==0.17.6
+          ruff="$RUNNER_TEMP/ruff-venv/bin/ruff"
+          mapfile -d '' files < <(git ls-files -z '*.py' '*.pyi')
+          "$ruff" check --fix "${files[@]}" || test "$?" = 1
+          git diff --check
+          git diff --stat
+          git diff --binary > "$RUNNER_TEMP/safe-fixes.patch"
+          python3 - <<'PY'
+          import pathlib, subprocess
+          for name in subprocess.check_output(['git','diff','--name-only','-z']).decode().split('\0'):
+              if name:
+                  assert name.endswith(('.py','.pyi')), name
+                  compile(pathlib.Path(name).read_bytes(), name, 'exec')
+          PY
+          git add -- '*.py' '*.pyi'
+          git -c user.name=compiler-ci -c user.email=41898282+github-actions[bot]@users.noreply.github.com commit -m 'Apply repository-wide safe Ruff fixes'
+          git rev-parse HEAD
+          test "$(git ls-remote origin "refs/heads/$branch" | cut -f1)" = "$base"
+          git push origin "HEAD:refs/heads/$branch"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: safe-fixes
+          path: ${{ runner.temp }}/safe-fixes.patch
