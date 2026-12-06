@@ -1,0 +1,57 @@
+name: Compiler Python Ruff audit
+on:
+  push:
+    branches: [ci/ruff-cleanup-20261206]
+    paths: [.github/workflows/ruff-cleanup-once.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+  statuses: write
+jobs:
+  ruff:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: '595a57f0ae2fa7b9332ef5a17be991478ba2e362'
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - name: Check all tracked Python sources
+        working-directory: compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 595a57f0ae2fa7b9332ef5a17be991478ba2e362
+          git rev-parse HEAD
+          python3 -m venv "$RUNNER_TEMP/ruff-venv"
+          "$RUNNER_TEMP/ruff-venv/bin/pip" install ruff
+          ruff="$RUNNER_TEMP/ruff-venv/bin/ruff"
+          "$ruff" --version
+          mkdir -p "$RUNNER_TEMP/ruff-report"
+          mapfile -d '' files < <(git ls-files -z '*.py' '*.pyi')
+          echo "Tracked Python files: ${#files[@]}"
+          (( ${#files[@]} > 0 ))
+          "$ruff" check --statistics "${files[@]}" || test "$?" = 1
+          "$ruff" check --fix --output-format concise "${files[@]}" || test "$?" = 1
+          git diff --stat
+          git diff --binary > "$RUNNER_TEMP/ruff-report/safe-fixes.patch"
+          "$ruff" check --output-format concise "${files[@]}" > "$RUNNER_TEMP/ruff-report/remaining.txt" || test "$?" = 1
+          cat "$RUNNER_TEMP/ruff-report/remaining.txt"
+          git diff --name-only
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ruff-cleanup-report
+          path: ${{ runner.temp }}/ruff-report/
+      - name: Publish audit execution status
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ job.status }}
+        run: |
+          state=failure
+          if [ "$RESULT" = success ]; then state=success; fi
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" -f state="$state" -f context="ruff-audit-execution" -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" -f description="Audit execution only; inspect remaining lint findings"
