@@ -1,101 +1,77 @@
-name: Driver native ABI tests (prebuilt)
+name: Driver native ABI tests (source build)
 on:
   workflow_dispatch:
     inputs:
       expected_source_sha:
-        description: 'Expected compiler source SHA (optional)'
+        description: 'Exact compiler source SHA (optional; defaults to main)'
         required: false
         type: string
+  schedule:
+    - cron: '41 9 * * *'
+  pull_request:
+    paths: ['.github/workflows/verify-driver-native.yml']
 permissions:
   contents: read
 concurrency:
-  group: driver-native-tests
+  group: driver-native-tests-${{ github.event_name == 'pull_request' && github.head_ref || inputs.expected_source_sha || 'main' }}
   cancel-in-progress: true
 jobs:
-  changed:
+  verify:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
-    outputs:
-      source_sha: ${{ steps.source.outputs.sha }}
-      publication_sha: ${{ steps.source.outputs.publication }}
-      needs_test: ${{ steps.cache.outputs['cache-hit'] != 'true' }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
           repository: bingordo/compiler
-          ref: expr-rule-gen-binaries
-          path: binary-source
+          ref: ${{ inputs.expected_source_sha || 'main' }}
+          path: compiler
           ssh-key: ${{ secrets.CI_KEY }}
           persist-credentials: false
-          sparse-checkout: |
-            dist/driver-native
-      - name: Check the published source before cache lookup
+      - name: Verify exact source
         id: source
-        shell: bash
+        working-directory: compiler
         env:
-          EXPECTED_SHA: ${{ inputs.expected_source_sha }}
+          EXPECTED: ${{ inputs.expected_source_sha }}
         run: |
           set -euo pipefail
-          sha="$(cat binary-source/dist/driver-native/source-sha.txt)"
+          sha=$(git rev-parse HEAD)
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
-          publication="$(git -C binary-source rev-parse HEAD)"
-          if [ -n "$EXPECTED_SHA" ] && [ "$sha" != "$EXPECTED_SHA" ]; then
-            echo "::error::Expected compiler source $EXPECTED_SHA but publication contains $sha"
-            exit 1
-          fi
-          printf 'sha=%s\npublication=%s\n' "$sha" "$publication" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache/restore@v4
+          if [[ -n "$EXPECTED" ]]; then test "$sha" = "$EXPECTED"; fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Compiler revision: $sha" >> "$GITHUB_STEP_SUMMARY"
+      - name: Check exact successful source
         id: cache
+        uses: actions/cache/restore@v4
         with:
           path: .driver-native-verified
-          key: driver-native-verified-${{ steps.source.outputs.publication }}-v2
+          key: driver-native-source-v1-${{ steps.source.outputs.sha }}
           lookup-only: true
-      - name: Report cached verification
-        if: steps.cache.outputs.cache-hit == 'true'
-        run: echo 'Cached driver native pass for source ${{ steps.source.outputs.sha }} at publication ${{ steps.source.outputs.publication }}' >> "$GITHUB_STEP_SUMMARY"
-  verify:
-    needs: changed
-    if: ${{ needs.changed.outputs.needs_test == 'true' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
+      - name: Configure public frontend access
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+          git config --global --add url."https://github.com/".insteadOf "git@github.com:"
+      - uses: Swatinem/rust-cache@v2
+        if: steps.cache.outputs.cache-hit != 'true'
         with:
-          repository: bingordo/compiler
-          ref: ${{ needs.changed.outputs.publication_sha }}
-          path: binary-source
-          ssh-key: ${{ secrets.CI_KEY }}
-          persist-credentials: false
-          sparse-checkout: |
-            dist/driver-native
-      - name: Verify provenance and unpack
-        shell: bash
-        env:
-          SOURCE_SHA: ${{ needs.changed.outputs.source_sha }}
-          PUBLICATION_SHA: ${{ needs.changed.outputs.publication_sha }}
-        run: |
-          set -euo pipefail
-          test "$(git -C binary-source rev-parse HEAD)" = "$PUBLICATION_SHA"
-          cd binary-source/dist/driver-native
-          test "$(cat source-sha.txt)" = "$SOURCE_SHA"
-          sha256sum -c sha256.txt
-          mkdir -p "$RUNNER_TEMP/driver-native"
-          tar -xzf driver-native-linux-x86_64.tar.gz -C "$RUNNER_TEMP/driver-native"
-          test -x "$RUNNER_TEMP/driver-native/driver-native-tests"
-          echo "Compiler source: $(cat source-sha.txt)"
-      - name: Execute driver native ABI suite
-        shell: bash
-        run: |
-          "$RUNNER_TEMP/driver-native/driver-native-tests" --nocapture
-      - name: Record passing source SHA
-        shell: bash
+          workspaces: compiler -> target
+          key: driver-native-source-v1
+          cache-workspace-crates: 'true'
+      - name: Build and execute native driver ABI suite
+        if: steps.cache.outputs.cache-hit != 'true'
+        working-directory: compiler
+        run: cargo test -p compiler --bin compiler -- --nocapture
+      - name: Record passing source
+        if: steps.cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p .driver-native-verified
-          printf '%s\n' '${{ needs.changed.outputs.source_sha }}' > .driver-native-verified/source-sha.txt
+          printf '%s\n' '${{ steps.source.outputs.sha }}' > .driver-native-verified/source-sha.txt
       - uses: actions/cache/save@v4
+        if: steps.cache.outputs.cache-hit != 'true'
         with:
           path: .driver-native-verified
-          key: driver-native-verified-${{ needs.changed.outputs.publication_sha }}-v2
-
+          key: driver-native-source-v1-${{ steps.source.outputs.sha }}
   report-failure:
     needs: verify
     if: ${{ always() && needs.verify.result == 'failure' }}
@@ -113,12 +89,12 @@ jobs:
             echo "::error::Set COMPILER_ISSUES_TOKEN to a fine-grained token with bingordo/compiler Issues: read/write."
             exit 1
           fi
-          title="[CI] Prebuilt driver native ABI verification failing"
-          existing="$(gh api --method GET 'repos/bingordo/compiler/issues' -f state=open -f per_page=100 --jq '.[] | select(.pull_request == null and .title == "[CI] Prebuilt driver native ABI verification failing") | .number' | head -n 1)"
+          title="[CI] Driver native ABI verification failing"
+          existing="$(gh api --method GET 'repos/bingordo/compiler/issues' -f state=open -f per_page=100 --jq '.[] | select(.pull_request == null and .title == "[CI] Driver native ABI verification failing") | .number' | head -n 1)"
           if [ -n "$existing" ]; then
             gh api --method POST "repos/bingordo/compiler/issues/$existing/comments" -f body="Driver verification failed again: $RUN_URL" >/dev/null
             echo "Updated existing issue #$existing"
           else
-            gh api --method POST repos/bingordo/compiler/issues -f title="$title" -f body="Automated driver ABI verification failed. Run: $RUN_URL\n\nCheck the verification job logs and the matching publisher run. This issue is reused for subsequent failures." >/dev/null
+            gh api --method POST repos/bingordo/compiler/issues -f title="$title" -f body="Automated driver ABI verification failed. Run: $RUN_URL\n\nCheck the verification job logs and the exact compiler source revision. This issue is reused for subsequent failures." >/dev/null
             echo "Opened regression issue in bingordo/compiler"
           fi
