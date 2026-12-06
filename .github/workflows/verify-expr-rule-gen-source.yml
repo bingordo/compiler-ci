@@ -1,0 +1,118 @@
+name: Verify expression-rule generator from source
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Compiler source revision
+        default: main
+        type: string
+  schedule:
+    - cron: '17 9 * * *'
+  pull_request:
+    paths: ['.github/workflows/verify-expr-rule-gen-source.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: ${{ inputs.source_ref || 'main' }}
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - name: Record source provenance
+        run: git rev-parse HEAD | tee "$RUNNER_TEMP/source-sha.txt" >> "$GITHUB_STEP_SUMMARY"
+      - name: Install Z3 for proof-backed tests
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends z3
+      - name: Test standalone generator (no compiler workspace/dependencies)
+        run: cargo test --manifest-path tools/expr-rule-gen/Cargo.toml
+      - name: Compile standalone generator (no compiler workspace/dependencies)
+        run: cargo build --release --manifest-path tools/expr-rule-gen/Cargo.toml
+      - name: Stage verified binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp tools/expr-rule-gen/target/release/expr-rule-gen "$RUNNER_TEMP/expr-rule-gen"
+          chmod 755 "$RUNNER_TEMP/expr-rule-gen"
+          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/expr-rule-gen-linux-x86_64.tar.gz" expr-rule-gen
+      - name: Synthesize and verify dedicated generated artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v z3 >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq z3
+          fi
+          mkdir -p "$RUNNER_TEMP/verified-generated"
+          bin="$RUNNER_TEMP/expr-rule-gen"
+          "$bin" --self-test
+          "$bin" --conditional-only --format json --output "$RUNNER_TEMP/verified-generated/expr_rules.json"
+          "$bin" --conditional-only --format rust --output "$RUNNER_TEMP/verified-generated/expr_rules.rs"
+          "$bin" --fusion-only --format json --output "$RUNNER_TEMP/verified-generated/expr_fusion.json"
+          "$bin" --fusion-only --format rust --output "$RUNNER_TEMP/verified-generated/expr_fusion.rs"
+          "$bin" --fusion-only --format rust --check "$RUNNER_TEMP/verified-generated/expr_fusion.rs"
+          "$bin" --fusion-only --format json --check "$RUNNER_TEMP/verified-generated/expr_fusion.json"
+          if "$bin" --fusion-only --max-proofs 1 --output "$RUNNER_TEMP/incomplete-fusion.txt"; then
+            echo "fusion generator must reject an insufficient proof budget" >&2
+            exit 1
+          fi
+          test ! -e "$RUNNER_TEMP/incomplete-fusion.txt"
+          python3 - "$RUNNER_TEMP/verified-generated/expr_fusion.json" <<'PY'
+          import json,sys
+          with open(sys.argv[1],encoding="utf-8") as f: data=json.load(f)
+          assert data["schema"]=="compiler.expr-fusion.v1"
+          assert data["proof"]["logic"]=="QF_BV" and data["proof"]["width"]==32
+          assert not data["rule_limit_reached"]
+          assert len(data["rules"])==5, len(data["rules"])
+          assert all(x["compile_time_fold"] and x["runtime_ops_before"]==2
+                     and x["runtime_ops_after"]==1 for x in data["rules"])
+          assert {(r["lhs"]["lhs"]["op"],r["lhs"]["op"]) for r in data["rules"]}=={
+            ("Add","Add"),("Add","Sub"),("Sub","Add"),("Sub","Sub"),("Mul","Mul")}
+          PY
+          python3 - "$RUNNER_TEMP/verified-generated/expr_rules.json" <<'PY'
+          import json
+          import sys
+          with open(sys.argv[1], encoding="utf-8") as f:
+              generated = json.load(f)
+          assert isinstance(generated["rule_limit_reached"], bool)
+          assert len(generated["rules"]) > 0
+          PY
+          # Generated fusion matcher is imported beside the existing generated
+          # pure-tree opcode enum; both are compiled without the compiler workspace.
+          cat > "$RUNNER_TEMP/verified-generated/fusion-wrapper.rs" <<EOF
+          #[path = "$RUNNER_TEMP/verified-generated/expr_rules.rs"]
+          mod generated_expr_matcher;
+          #[path = "$RUNNER_TEMP/verified-generated/expr_fusion.rs"]
+          mod generated_fusion;
+          EOF
+          rustc --edition=2021 -O --test "$RUNNER_TEMP/verified-generated/fusion-wrapper.rs" -o "$RUNNER_TEMP/verified-generated/fusion-tests"
+          "$RUNNER_TEMP/verified-generated/fusion-tests"
+          # Compile and execute the actual synthesized source before publishing it.
+          rustc --edition=2021 -O --test "$RUNNER_TEMP/verified-generated/expr_rules.rs" \
+            -o "$RUNNER_TEMP/verified-generated/rule-tests"
+          "$RUNNER_TEMP/verified-generated/rule-tests"
+          # The version committed in compiler-opt is reviewed/generated code,
+          # not a hand-maintained fork of the rule template.
+          if test -f crates/opt/src/generated/expr_rules.rs; then
+            cmp crates/opt/src/generated/expr_rules.rs "$RUNNER_TEMP/verified-generated/expr_rules.rs"
+          fi
+          if test -f crates/opt/src/generated/expr_fusion.rs; then
+            cmp crates/opt/src/generated/expr_fusion.rs "$RUNNER_TEMP/verified-generated/expr_fusion.rs"
+          fi
+      - name: Package verified artifact checksums
+        run: |
+          cd "$RUNNER_TEMP"
+          sha256sum expr-rule-gen-linux-x86_64.tar.gz verified-generated/expr_rules.{rs,json} verified-generated/expr_fusion.{rs,json} > sha256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: expr-rule-gen-verified
+          path: |
+            ${{ runner.temp }}/expr-rule-gen-linux-x86_64.tar.gz
+            ${{ runner.temp }}/verified-generated/*.rs
+            ${{ runner.temp }}/verified-generated/*.json
+            ${{ runner.temp }}/source-sha.txt
+            ${{ runner.temp }}/sha256.txt
