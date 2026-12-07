@@ -311,7 +311,7 @@ jobs:
     needs: differential
     if: ${{ needs.differential.result == 'success' && needs.differential.outputs.compiler_sha != '' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 100
+    timeout-minutes: 120
     container:
       image: ghcr.io/edgcpp/ci-runner@sha256:14b3948c2ce12cfa5472e5a6c468393d15426f3a67685cc35d830ea5db2acdf8
       options: --cap-add=SYS_PTRACE --security-opt seccomp=unconfined
@@ -360,31 +360,17 @@ jobs:
           test "$(git -C edgcpp rev-parse HEAD)" = "$EDG_SOURCE_SHA"
           printf 'Compiler SHA: %s\nEDG package SHA: %s\n' "$COMPILER_SHA" "$EDG_SOURCE_SHA" >>"$GITHUB_STEP_SUMMARY"
 
-      - name: Configure EDG header tooling without rebuilding full frontend
+      - name: Build pinned EDG callable library with debug symbols
         working-directory: edgcpp
         env:
           EDG_BASE: ${{ github.workspace }}/edgcpp/bases/docker/dev-env/gcc
         run: |
           set -euo pipefail
-          cmake --preset linux-gcc-release -DEDG_BUILD_LIB=OFF -DEDG_BUILD_CALLABLE_LIBRARY=ON -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
-          cmake --build build/gcc-release --target error-info --parallel 2
-          test -s build/gcc-release/src/includes/err_codes.h
-          test -s build/gcc-release/src/includes/err_data.h
-
-      - name: Restore checksummed upstream EDG callable release
-        working-directory: edgcpp
-        run: |
-          set -euo pipefail
-          mkdir -p build/gcc-release/lib build/prebuilt-edg
-          curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 4 --retry-delay 2 \
-            "https://github.com/bingundu/edgcpp/releases/download/$EDG_RELEASE_TAG/edgcpfe-ci-upstream-callable-edg-release-20261114-linux-x86_64.tar.gz" \
-            -o build/prebuilt-edg/archive.tar.gz
-          printf '%s  %s\n' "$EDG_RELEASE_SHA256" build/prebuilt-edg/archive.tar.gz | sha256sum -c -
-          tar -xzf build/prebuilt-edg/archive.tar.gz -C build/prebuilt-edg
-          grep -Fx "commit=$EDG_SOURCE_SHA" build/prebuilt-edg/BUILD-INFO.txt
-          grep -Fx 'platform=linux-x86_64' build/prebuilt-edg/BUILD-INFO.txt
-          test -s build/prebuilt-edg/lib/libedgcpfe.a
-          cp build/prebuilt-edg/lib/libedgcpfe.a build/gcc-release/lib/libedgcpfe.a
+          cmake --preset linux-gcc-release -DCMAKE_BUILD_TYPE=RelWithDebInfo -DEDG_BUILD_LIB=OFF -DEDG_BUILD_CALLABLE_LIBRARY=ON -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+          cmake --build build/gcc-release --target edgcpfe --parallel 2
+          test -s build/gcc-release/lib/libedgcpfe.a
+          readelf -SW build/gcc-release/lib/libedgcpfe.a > "$RUNNER_TEMP/edg-dwarf-sections.txt"
+          grep -m 1 -E '\.debug_info|\.zdebug_info' "$RUNNER_TEMP/edg-dwarf-sections.txt"
 
       - name: Install pinned Rust toolchain
         run: |
@@ -448,7 +434,7 @@ jobs:
           readelf -SW "$driver" > driver-sections.txt
           grep -E "\.debug_info|\.zdebug_info" driver-sections.txt
           readelf -SW "$GITHUB_WORKSPACE/edgcpp/build/gcc-release/lib/libedgcpfe.a" > edg-library-sections.txt
-          if grep -E "\.debug_info|\.zdebug_info" edg-library-sections.txt | head -5; then :; fi
+          grep -m 5 -E "\.debug_info|\.zdebug_info" edg-library-sections.txt
           ulimit -c unlimited || true
           cat /proc/sys/kernel/core_pattern > core-pattern.txt
           for role in x y; do
@@ -456,7 +442,7 @@ jobs:
             test -s "$src"
             # GDB generates an ELF core directly, independent of host core_pattern.
             gdb -nx -batch -ex 'set pagination off' -ex 'set debuginfod enabled off' \
-              -ex run -ex 'thread apply all bt full' -ex 'info registers' \
+              -ex run -ex 'set print elements 32' -ex 'bt 20' -ex 'frame 0' -ex 'info args' -ex 'info locals' -ex 'list' -ex 'info registers' \
               -ex "generate-core-file $CRASH_DIR/core-$role" \
               --args "$driver" "$CRASH_DIR/$role.o" --gcc --c11 --no_strict_gnu --gnu_version "$version" "$src" \
               > "gdb-$role.log" 2>&1 || true
