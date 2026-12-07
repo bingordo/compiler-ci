@@ -1,0 +1,114 @@
+name: Ruff split validation 3
+on:
+  push:
+    branches: [ci/ruff-cleanup-20261206]
+    paths: [.github/workflows/ruff-split-validation-3.yml]
+permissions:
+  contents: read
+  statuses: write
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - sha: 89373976318d7eaf095b482fb26d5cd8dadf9f02
+            group: generators
+            count: 48
+          - sha: a420e57fa3e0934c29ed64ea14d41bb4d0d262a1
+            group: symbolic
+            count: 86
+          - sha: 8d57e8c5da1082b61c6a9ee5238f18eb1a53b70e
+            group: ci-tools
+            count: 21
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: ${{ matrix.sha }}
+          fetch-depth: 2
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - name: Verify exact candidate and inspect removed imports
+        env:
+          EXPECTED: ${{ matrix.sha }}
+          GROUP: ${{ matrix.group }}
+          COUNT: ${{ matrix.count }}
+          PYTHONPATH: tools
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          python3 -m venv "$RUNNER_TEMP/venv"
+          export PATH="$RUNNER_TEMP/venv/bin:$PATH"
+          python -m pip install pytest==9.2.0 z3-solver==5.5.0.0 pyyaml
+          git diff --check HEAD^ HEAD
+          mapfile -t files < <(git diff --name-only HEAD^ HEAD -- '*.py')
+          test "${#files[@]}" = "$COUNT"
+          python -m compileall -q "${files[@]}"
+          python - <<'PY'
+          import ast, pathlib, subprocess
+          def imports(tree):
+              return {n.asname or (n.name.split('.')[0] if isinstance(t, ast.Import) else n.name)
+                      for t in tree.body if isinstance(t, (ast.Import, ast.ImportFrom))
+                      for n in t.names}
+          paths = subprocess.check_output(['git','diff','--name-only','HEAD^','HEAD','--','*.py'],text=True).splitlines()
+          removed = {}
+          for name in paths:
+              before = ast.parse(subprocess.check_output(['git','show','HEAD^:'+name],text=True))
+              after = ast.parse(pathlib.Path(name).read_text())
+              names = imports(before)-imports(after)
+              if names:
+                  removed.setdefault(pathlib.Path(name).stem, set()).update(names)
+          suspects = []
+          for name in subprocess.check_output(['git','ls-files','*.py'],text=True).splitlines():
+              tree = ast.parse(pathlib.Path(name).read_bytes())
+              modules = {}
+              for n in ast.walk(tree):
+                  if isinstance(n,ast.Import):
+                      for alias in n.names:
+                          stem=alias.name.split('.')[-1]
+                          if stem in removed:
+                              modules[alias.asname or alias.name]=stem
+                  elif isinstance(n,ast.ImportFrom) and n.module:
+                      stem=n.module.split('.')[-1]
+                      for alias in n.names:
+                          if alias.name in removed.get(stem,set()):
+                              suspects.append((name,n.lineno,stem,alias.name))
+              for n in ast.walk(tree):
+                  if isinstance(n,ast.Attribute) and isinstance(n.value,ast.Name):
+                      stem=modules.get(n.value.id)
+                      if n.attr in removed.get(stem,set()):
+                          suspects.append((name,n.lineno,stem,n.attr))
+          for suspect in sorted(set(suspects)):
+              print('Possible removed re-export:', *suspect)
+          print('Removed-import reference audit:',len(suspects))
+          assert not suspects, 'Review potential cross-module re-export removals'
+          PY
+          case "$GROUP" in
+            generators)
+              python -m unittest discover -s tools -p 'test_regen_x86*.py' -v
+              python -m unittest discover -s tools -p 'test_x86_scalar*.py' -v
+              python -m unittest discover -s tools -p 'test_x86_simd*.py' -v
+              ;;
+            symbolic)
+              python -m unittest discover -s tools -p 'test_x86_isl*.py' -v
+              python -m unittest discover -s tools -p 'test_x86_s3l*.py' -v
+              python -m pytest -q tools/test_x86_effect_proofs.py tools/test_x86_ctz_discovery.py
+              ;;
+            ci-tools)
+              python -m pytest -q tools/test_affected_crates.py tools/test_check_doc_links.py tools/test_regression.py tools/test_regression_baselines.py tools/test_deepseek_read_retry.py
+              python -m unittest discover -s tools/tests -p 'test_*.py' -v
+              ;;
+          esac
+      - name: Publish validation result
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ job.status }}
+          GROUP: ${{ matrix.group }}
+        run: |
+          state=failure
+          if [ "$RESULT" = success ]; then state=success; fi
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" -f state="$state" -f context="ruff-split-3/$GROUP" -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
