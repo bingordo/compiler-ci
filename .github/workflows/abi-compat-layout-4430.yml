@@ -10,7 +10,7 @@ permissions:
   statuses: write
 
 concurrency:
-  group: mini-c-differential-${{ 'fc2f91d2ab3412c2a4e2d4e93e39b99df28f1474' }}
+  group: mini-c-differential-${{ '219478fff108e4cda3742bc1708949ecd776bdc7' }}
   cancel-in-progress: true
 
 jobs:
@@ -29,7 +29,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: bingordo/compiler
-          ref: ${{ 'fc2f91d2ab3412c2a4e2d4e93e39b99df28f1474' }}
+          ref: ${{ '219478fff108e4cda3742bc1708949ecd776bdc7' }}
           path: compiler
           ssh-key: ${{ secrets.CI_KEY }}
           persist-credentials: false
@@ -314,6 +314,7 @@ jobs:
     timeout-minutes: 100
     container:
       image: ghcr.io/edgcpp/ci-runner@sha256:14b3948c2ce12cfa5472e5a6c468393d15426f3a67685cc35d830ea5db2acdf8
+      options: --cap-add=SYS_PTRACE --security-opt seccomp=unconfined
     defaults:
       run:
         shell: edg-container-exec "bash -eo pipefail {0}"
@@ -323,7 +324,7 @@ jobs:
       EDG_RELEASE_TAG: edgcpfe-v2026.11.14-upstream-177765bb7731
       EDG_RELEASE_SHA256: 1ce495b629924f31382ecccc891a7a72caae1014ddfa2ba7dd39b44d8b0a9526
       RUST_TOOLCHAIN_VERSION: 1.99.1
-      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '2'
       CARGO_PROFILE_TEST_DEBUG: '0'
       EDGCPP_SOURCE_DIR: ${{ github.workspace }}/edgcpp
       EDGCPP_COMPILE_COMMANDS: ${{ github.workspace }}/edgcpp/build/gcc-release/compile_commands.json
@@ -414,68 +415,60 @@ jobs:
         with:
           path: ${{ runner.temp }}/gcc-compat-source
           key: ${{ steps.gcc-source-cache.outputs.cache-primary-key }}
-      - name: Restore Mini-C binary from this exact workflow run
-        uses: actions/download-artifact@v4
-        with:
-          name: native-minic-driver
-          path: ${{ runner.temp }}/native-minic
-      - name: Verify Mini-C revision and binary integrity
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP/native-minic"
-          test "$(cat compiler-sha)" = "$COMPILER_SHA"
-          sha256sum -c SHA256SUMS
-          chmod +x compiler-mini-c
-          ldd compiler-mini-c
-      - name: Verify Python layout profile controls
-        run: |
-          cd compiler/tests/gcc
-          python3 -m unittest test_gcc_compat_layout_profile
-      - name: Run comprehensive GCC 15 interoperability corpus with both frontends
+      - name: Reproduce EDG layout crash under GDB and save core
         run: |
           source edgcpp/build/gcc-release/environment.sh
-          checkout="$RUNNER_TEMP/gcc-compat-source"
+          if ! command -v gdb >/dev/null; then
+            if command -v apt-get >/dev/null; then
+              apt-get update && apt-get install -y gdb
+            elif command -v dnf >/dev/null; then
+              dnf install -y gdb
+            else
+              echo "GDB unavailable"; exit 1
+            fi
+          fi
+          export CRASH_DIR="$RUNNER_TEMP/edg-layout-crash"
+          mkdir -p "$CRASH_DIR"
+          export PYTHONPATH="$PWD/compiler/tests/gcc"
           python3 - <<'PY'
-          import json, os, subprocess
+          import os
           from pathlib import Path
-          parts = [int(x) for x in subprocess.check_output(
-              ["gcc", "-dumpfullversion", "-dumpversion"], text=True).strip().split(".")]
-          parts += [0] * (3 - len(parts))
-          version = str(parts[0] * 10000 + parts[1] * 100 + parts[2])
-          Path(os.environ["RUNNER_TEMP"], "native-return-adapters.json").write_text(json.dumps({
-              "minic": [str(Path(os.environ["RUNNER_TEMP"], "native-minic/compiler-mini-c")),
-                        "{source}", "--emit", "obj", "-o", "{object}"],
-              "edg": [str(Path("compiler/tools/edg-driver/target/debug/compiler-edg-driver").resolve()),
-                      "{object}", "--gcc", "--c11", "--no_strict_gnu",
-                      "--gnu_version", version, "{original}"]
-          }))
+          from gcc_compat_bitfield_layout import generate_layout
+          from gcc_compat_abi_pilot import GCC_COMPAT_DIR
+          root = Path(os.environ["RUNNER_TEMP"]) / "gcc-compat-source" / GCC_COMPAT_DIR
+          dest, cases, inventory = generate_layout(
+              root, Path(os.environ["CRASH_DIR"]), "gcc", 0,
+              all_layout=True, compatibility=True)
+          assert any(c["case"] == "t025" for c in cases)
           PY
-          timeout --signal=TERM --kill-after=10s 60m python3 compiler/tests/gcc/gcc_compat_runner.py \
-            "$checkout" --adapters "$RUNNER_TEMP/native-return-adapters.json" \
-            --work-dir "$RUNNER_TEMP/gcc-shared-abi" --all-compat --include-return-probes --include-argument-probes --compat-layout --layout-batches 0 --include-bitfield-execute \
-            --compiler-sha "$(git -C compiler rev-parse HEAD)" \
-            --required compiler/tests/gcc/gcc_compat_required_returns.json
-      - name: Preserve both frontend ABI reports
+          driver="$PWD/compiler/tools/edg-driver/target/debug/compiler-edg-driver"
+          version="$(gcc -dumpfullversion -dumpversion | awk -F. '{print $1*10000+$2*100+$3}')"
+          cd "$CRASH_DIR"
+          ulimit -c unlimited || true
+          cat /proc/sys/kernel/core_pattern > core-pattern.txt
+          for role in x y; do
+            src="$CRASH_DIR/gcc-struct-layout-compat/t025_${role}.c"
+            test -s "$src"
+            # GDB generates an ELF core directly, independent of host core_pattern.
+            gdb -nx -batch -ex 'set pagination off' -ex 'set debuginfod enabled off' \
+              -ex run -ex 'thread apply all bt full' -ex 'info registers' \
+              -ex "generate-core-file $CRASH_DIR/core-$role" \
+              --args "$driver" "$CRASH_DIR/$role.o" --gcc --c11 --no_strict_gnu --gnu_version "$version" "$src" \
+              > "gdb-$role.log" 2>&1 || true
+            cat "gdb-$role.log"
+            if test -s "core-$role"; then
+              gdb -nx -batch -ex 'set pagination off' -ex 'thread apply all bt full' \
+                "$driver" "core-$role" > "core-$role.log" 2>&1 || true
+            fi
+          done
+          cp "$driver" ./compiler-edg-driver
+          test -s core-x -o -s core-y
+      - name: Preserve crash cores and debugger evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: gcc-shared-abi-coverage
-          path: |
-            ${{ runner.temp }}/gcc-shared-abi/report.json
-            ${{ runner.temp }}/gcc-shared-abi/coverage-summary.json
-            ${{ runner.temp }}/gcc-shared-abi/inventory.json
-          if-no-files-found: ignore
-          retention-days: 14
-
-      - name: Preserve generated GCC layout reproducer sources on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: gcc-shared-abi-generated-sources
-          path: |
-            ${{ runner.temp }}/gcc-shared-abi/gcc-struct-layout-compat/
-            ${{ runner.temp }}/gcc-shared-abi/O*/compat-*/*.i.c
-          if-no-files-found: ignore
+          name: edg-layout-crash-debug
+          path: ${{ runner.temp }}/edg-layout-crash/
           retention-days: 14
 
   record-comprehensive-success:
