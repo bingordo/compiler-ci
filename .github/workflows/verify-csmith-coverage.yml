@@ -3,7 +3,8 @@ name: M10 Csmith unmodified C coverage probe
 # A bounded, source-hashed native differential campaign runs every four hours.
 # An explicit nonzero native minimum prevents coverage-only false success.
 # Every scheduled run covers the next disjoint 16-seed UTC window; manual and
-# PR runs keep fixed replay seeds. Source hashes and the seed base are retained.
+# PR runs keep fixed replay seeds. Never credit an old published binary as
+# current-main differential validation: fail before generation if stale.
 # The PR trigger runs the campaign once when this workflow is changed.
 on:
   schedule:
@@ -161,9 +162,18 @@ jobs:
           echo "frontend_sha=$frontend_sha" >> "$GITHUB_OUTPUT"
           current_main="$(git -C compiler rev-parse HEAD)"
           echo "Published binary compiler SHA: $source_sha; source compiler/main checkout: $current_main; pinned Mini-C SHA: $frontend_sha" >> "$GITHUB_STEP_SUMMARY"
-          if [[ "$current_main" != "$source_sha" ]]; then
-            echo "::warning::Csmith ran published Mini-C source $source_sha, not current compiler/main $current_main; publisher refresh pending or source advanced"
+          # The published artifact must correspond to the actual compiler
+          # main head at execution time, not just the checkout snapshot.
+          # Abort before generating seeds rather than count stale binary
+          # results as a green current-main regression.
+          upstream_main="$(git -C compiler ls-remote origin refs/heads/main | cut -f1)"
+          [[ "$upstream_main" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$source_sha" != "$current_main" || "$source_sha" != "$upstream_main" ]]; then
+            echo "::error::Stale Mini-C differential bundle: published=$source_sha checked_out=$current_main current_main=$upstream_main"
+            echo "Current-main native Csmith not run; Mini-C publisher must refresh the exact compiler/main binary first." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
           fi
+          echo "Exact compiler/main native Csmith prerequisite satisfied: $source_sha" >> "$GITHUB_STEP_SUMMARY"
       - name: Install Csmith 2.3 and independent C compilers
         shell: bash
         run: |
@@ -176,6 +186,17 @@ jobs:
           test -s "$header"
           echo "CSMITH_INCLUDE=$(dirname "$header")" >> "$GITHUB_ENV"
           echo "Csmith package $version" >> "$GITHUB_STEP_SUMMARY"
+      - name: Reconfirm current-main bundle before native comparisons
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ steps.compiler.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          current="$(git -C compiler ls-remote origin refs/heads/main | cut -f1)"
+          [[ "$current" =~ ^[0-9a-f]{40}$ && "$current" == "$SOURCE_SHA" ]] || {
+            echo "::error::Compiler main advanced during Csmith preparation; published=$SOURCE_SHA latest=$current"
+            exit 1
+          }
       - name: Generate original Csmith translation units
         shell: bash
         env:
