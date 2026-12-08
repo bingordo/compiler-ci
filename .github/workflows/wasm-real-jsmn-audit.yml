@@ -251,7 +251,7 @@ jobs:
                   report["wasm"]="compile_gap"
                   report["diagnostic"]=out.stderr
                   report["partial_artifact"]=wasm.exists()
-                  fail=wasm.exists() or out.returncode<0 or out.returncode>=128 or "panicked at" in out.stderr
+                  fail=True
               else:
                   js="""const fs=require('node:fs');
           const e=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[1])),{}).exports;
@@ -285,6 +285,121 @@ jobs:
         with:
           name: sha256-audit
           path: sha256-audit.json
+          if-no-files-found: warn
+      - name: Install Csmith and ILP32 reference toolchains
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -qq -y --no-install-recommends csmith libcsmith-dev gcc-multilib clang
+      - name: Probe unchanged observable Csmith programs on Wasm
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p csmith-wasm-audit
+          python3 compiler/tools/csmith_probe.py --generate --cases-dir csmith-wasm-audit/cases --seed-base 1 --seed-count 8 --profile restricted-observable
+          export CSMITH_INCLUDE="$(dirname "$(dpkg -L libcsmith-dev | grep '/csmith.h
+        if: always()
+        run: test "${{ steps.enum_regression.outcome }}" = success
+
+ | head -n1)")"
+          python3 - <<'PY'
+          import collections, hashlib, json, os, pathlib, re, subprocess, sys
+          root=pathlib.Path.cwd()
+          base=root/"csmith-wasm-audit"
+          cases=base/"cases"
+          sys.path.insert(0,str(root/"compiler/tools"))
+          from csmith_probe import validate_manifest, run
+          manifest=validate_manifest(cases,cases/"manifest.json")
+          include=pathlib.Path(os.environ["CSMITH_INCLUDE"])
+          assert (include/"csmith.h").is_file()
+          # Official Csmith minimal runtime uses a checksum sum and scalar
+          # putchar instead of variadic printf; same unchanged header and
+          # flags on all three engines. This is a separate coverage profile,
+          # not equivalent to the default CRC runtime.
+          flags=["-DCSMITH_MINIMAL","-DNO_PRINTF","-I"+str(include)]
+          headers={p.name:hashlib.sha256(p.read_bytes()).hexdigest()
+                   for p in sorted(include.glob("*.h"))}
+          records=[]
+          node=r"""
+          const fs=require('node:fs');
+          const m=new WebAssembly.Module(fs.readFileSync(process.argv[1]));
+          const imports=WebAssembly.Module.imports(m);
+          for(const i of imports)
+            if(i.module!=='env'||i.name!=='putchar'||i.kind!=='function')
+              throw Error('unexpected import '+JSON.stringify(i));
+          const e=new WebAssembly.Instance(m,{env:{putchar(x){
+            process.stdout.write(String.fromCharCode(x&255));return x&255;
+          }}}).exports;
+          const result=e.main();
+          if(result!==0)throw Error('nonzero main result '+result);
+          """
+          def run_case(row):
+              rec={"seed":row["seed"],"source_sha256":row["source_sha256"]}
+              source=cases/row["filename"]
+              work=base/str(row["seed"])
+              work.mkdir()
+              observations=[]
+              def invoke(label,argv,seconds):
+                  result=run([str(x) for x in argv],seconds)
+                  (work/(label+".stdout")).write_bytes(result["stdout"])
+                  (work/(label+".stderr")).write_bytes(result["stderr"])
+                  rec[label]={"status":result["status"],"code":result["code"]}
+                  return result
+              def ok(result):
+                  return result["status"]=="ok" and result["code"]==0
+              for cc in ("gcc","clang"):
+                  exe=work/cc
+                  result=invoke(cc+"-compile",[cc,"-m32","-std=c11","-O2",*flags,source,"-o",exe],30)
+                  if not ok(result):
+                      rec["classification"]="reference-invalid";return rec
+                  result=invoke(cc+"-run",[exe],5)
+                  if not ok(result):
+                      rec["classification"]="reference-invalid";return rec
+                  observations.append(result["stdout"])
+              if observations[0]!=observations[1] or not re.fullmatch(rb"checksum = [0-9a-fA-F]+\n",observations[0]):
+                  rec["classification"]="reference-invalid";return rec
+              rec["reference_checksum"]=observations[0].decode().strip()
+              wasm=work/"candidate.wasm"
+              out=invoke("wasm-compile",[root/"compiler/target/debug/compiler",source,
+                   "--language","mini-c","--target","wasm32","--emit","wasm",
+                   "--wasm-export","main",*flags,"-o",wasm],30)
+              if not ok(out):
+                  # Ordinary rejection remains an unclassified coverage gap
+                  # until the checked diagnostic is triaged; crashes, timeout,
+                  # empty diagnostic and partial output are fatal.
+                  diag=out["stderr"]
+                  rec["diagnostic"]=diag.decode("utf8","replace")[:2000]
+                  rec["classification"]=("compile-gap" if out["status"]=="ok"
+                     and out["code"]==1 and diag and not wasm.exists()
+                     and not any(x in diag.lower() for x in
+                         (b"panicked at",b"stack overflow",b"internal compiler error",b"backtrace"))
+                     else "compiler-failure")
+                  return rec
+              out=invoke("wasm-run",["node","-e",node,wasm],5)
+              rec["classification"]=("runtime-failure" if not ok(out)
+                    else "passed" if out["stdout"]==observations[0] else "wrong-code")
+              return rec
+          for row in manifest["cases"]:
+              record=run_case(row)
+              records.append(record)
+              print("WASM_CSMITH",json.dumps(record),flush=True)
+          counts=dict(collections.Counter(r["classification"] for r in records))
+          summary={"compiler_sha":subprocess.check_output(["git","-C","compiler","rev-parse","HEAD"],text=True).strip(),
+                   "profile":"restricted-observable","runtime":"CSMITH_MINIMAL+NO_PRINTF",
+                   "reference_abi":"ILP32 (-m32) GCC and Clang",
+                   "runtime_header_sha256":headers,"counts":counts,"records":records,
+                   "distinct_reference_checksums":len({r["reference_checksum"] for r in records if "reference_checksum" in r}),
+                   "status":"DIFFERENTIAL_PASS" if counts.get("passed",0) and not any(counts.get(k,0) for k in ("wrong-code","runtime-failure","compiler-failure")) else "COVERAGE_ONLY_OR_FAILURE"}
+          print("WASM_CSMITH_SUMMARY",json.dumps(summary),flush=True)
+          (base/"summary.json").write_text(json.dumps(summary,indent=2)+"\n")
+          if any(counts.get(k,0) for k in ("wrong-code","runtime-failure","compiler-failure")):
+              raise SystemExit(1)
+          PY
+      - name: Preserve Csmith corpus and results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wasm-csmith-audit
+          path: csmith-wasm-audit/
           if-no-files-found: warn
       - name: Require checked enum and integer regression tests
         if: always()
