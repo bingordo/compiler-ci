@@ -52,11 +52,29 @@ jobs:
         with:
           workspaces: compiler -> target
           key: m410-libfuzzer-v1
+      - name: Resolve ELF tools for checked-out compiler revision
+        working-directory: compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          for kind in fuzz_corpus cross_tool_oracle; do
+            tool="tools/elf_${kind}.py"
+            if [[ ! -f "$tool" ]]; then
+              tool="tools/m410_elf_${kind}.py"
+            fi
+            test -f "$tool"
+            test -f "tools/test_$(basename "$tool")"
+            case "$kind" in
+              fuzz_corpus) key=ELF_CORPUS_TOOL ;;
+              cross_tool_oracle) key=ELF_ORACLE_TOOL ;;
+            esac
+            printf '%s=%s\n' "$key" "$tool" >> "$GITHUB_ENV"
+          done
       - name: Validate bounded corpus rollover and trusted artifact semantics
         working-directory: compiler
         run: |
-          python3 -m unittest discover -s tools -p 'test_m410_elf_fuzz_corpus.py' -v
-          python3 -m py_compile tools/m410_elf_fuzz_corpus.py
+          python3 -m unittest discover -s tools -p "test_$(basename "$ELF_CORPUS_TOOL")" -v
+          python3 -m py_compile "$ELF_CORPUS_TOOL"
       - name: Restore latest successful trusted main-branch fuzz corpus
         working-directory: compiler
         env:
@@ -68,7 +86,7 @@ jobs:
           # masks its exit code and previously allowed silent corpus resets.
           gh api "repos/$repo/actions/workflows/m410-elf-libfuzzer.yml/runs?branch=main&status=success&per_page=30" \
             > "$RUNNER_TEMP/m410-prior-runs.json"
-          python3 tools/m410_elf_fuzz_corpus.py trusted-runs \
+          python3 "$ELF_CORPUS_TOOL" trusted-runs \
             --api-json "$RUNNER_TEMP/m410-prior-runs.json" \
             --out "$RUNNER_TEMP/m410-trusted-run-ids.txt"
           mapfile -t previous_runs < "$RUNNER_TEMP/m410-trusted-run-ids.txt"
@@ -76,7 +94,7 @@ jobs:
           for run_id in "${previous_runs[@]}"; do
             gh api "repos/$repo/actions/runs/$run_id/artifacts?per_page=100" \
               > "$RUNNER_TEMP/m410-candidate-artifacts.json"
-            python3 tools/m410_elf_fuzz_corpus.py trusted-artifact \
+            python3 "$ELF_CORPUS_TOOL" trusted-artifact \
               --api-json "$RUNNER_TEMP/m410-candidate-artifacts.json" \
               --run-id "$run_id" \
               --out "$RUNNER_TEMP/m410-artifact-name.txt"
@@ -84,7 +102,7 @@ jobs:
             if [ -z "$artifact_name" ]; then continue; fi
             mkdir -p "$RUNNER_TEMP/m410-prior-bundle"
             gh run download "$run_id" --repo "$repo" --name "$artifact_name" --dir "$RUNNER_TEMP/m410-prior-bundle"
-            python3 tools/m410_elf_fuzz_corpus.py restore \
+            python3 "$ELF_CORPUS_TOOL" restore \
               --bundle "$RUNNER_TEMP/m410-prior-bundle" \
               --corpus fuzz/corpus \
               --receipt "$RUNNER_TEMP/m410-prior-receipt.json" \
@@ -127,9 +145,9 @@ jobs:
           M410_ELF_LINK_ORACLE_DIR: ${{ runner.temp }}/m410-fixed-oracle-objects
         run: |
           set -euo pipefail
-          python3 -m unittest discover -s tools -p 'test_m410_elf_cross_tool_oracle.py' -v
+          python3 -m unittest discover -s tools -p "test_$(basename "$ELF_ORACLE_TOOL")" -v
           cargo test -p compiler-backend --lib m410_independent_linker_oracle_fixture
-          python3 tools/m410_elf_cross_tool_oracle.py \
+          python3 "$ELF_ORACLE_TOOL" \
             --objects "$RUNNER_TEMP/m410-fixed-oracle-objects" \
             --seeded "$RUNNER_TEMP/m410-reference-elf-objects" \
             --out "$RUNNER_TEMP/m410-cross-tool-oracles" \
@@ -190,8 +208,8 @@ jobs:
         working-directory: compiler
         run: |
           set -euo pipefail
-          if [ ! -f tools/m410_elf_fuzz_corpus.py ]; then exit 1; fi
-          python3 tools/m410_elf_fuzz_corpus.py snapshot \
+          if [ ! -f "${ELF_CORPUS_TOOL:-}" ]; then exit 1; fi
+          python3 "$ELF_CORPUS_TOOL" snapshot \
             --corpus fuzz/corpus \
             --out "$RUNNER_TEMP/m410-elf-corpus-bundle" \
             --source-sha "$(git rev-parse HEAD)" \
