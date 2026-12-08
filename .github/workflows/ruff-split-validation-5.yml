@@ -1,0 +1,115 @@
+name: Ruff split validation 5
+on:
+  push:
+    branches: [ci/ruff-cleanup-20261206]
+    paths: [.github/workflows/ruff-split-validation-5.yml]
+permissions:
+  contents: read
+  statuses: write
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - sha: 8a5758287c4bd6810a4d14adc03cd920a59080c6
+            base: 28591ca9083c64ebd429822a37277e4c9bbb900d
+            group: miscellaneous
+          - sha: 063afca5ed4a0e0401e9af78b1b7b20153e1c132
+            base: 64cfe46efbe04f4913c2732d817974013e73538f
+            group: x86-other
+          - sha: 5a9c1a244ef1b248e6c1068f0ab076bb6d79526b
+            base: 4a986c3a23a42e6f7abc98e4fc02b222a91b8951
+            group: performance
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: ${{ matrix.sha }}
+          fetch-depth: 4
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - name: Validate changed files and cross-module imports
+        env:
+          EXPECTED: ${{ matrix.sha }}
+          BASE: ${{ matrix.base }}
+          GROUP: ${{ matrix.group }}
+          PYTHONPATH: tools
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          python3 -m venv "$RUNNER_TEMP/venv"
+          export PATH="$RUNNER_TEMP/venv/bin:$PATH"
+          python -m pip install pytest==9.2.0 z3-solver==4.15.4.0 pyyaml
+          git diff --check "$BASE" HEAD
+          mapfile -t files < <(git diff --name-only "$BASE" HEAD -- '*.py')
+          test "${#files[@]}" -gt 0
+          python -m compileall -q "${files[@]}"
+          python - <<'PY'
+          import ast, os, pathlib, subprocess
+          def imports(tree):
+              return {n.asname or (n.name.split('.')[0] if isinstance(t, ast.Import) else n.name)
+                      for t in tree.body if isinstance(t, (ast.Import, ast.ImportFrom))
+                      for n in t.names}
+          base = os.environ['BASE']
+          paths = subprocess.check_output(['git','diff','--name-only',base,'HEAD','--','*.py'],text=True).splitlines()
+          removed = {}
+          for name in paths:
+              before = ast.parse(subprocess.check_output(['git','show',base+':'+name],text=True))
+              after = ast.parse(pathlib.Path(name).read_bytes())
+              names = imports(before)-imports(after)
+              if names:
+                  removed.setdefault(pathlib.Path(name).stem,set()).update(names)
+          suspects = []
+          for name in subprocess.check_output(['git','ls-files','*.py'],text=True).splitlines():
+              tree = ast.parse(pathlib.Path(name).read_bytes())
+              modules = {}
+              for n in ast.walk(tree):
+                  if isinstance(n,ast.Import):
+                      for alias in n.names:
+                          stem=alias.name.split('.')[-1]
+                          if stem in removed:
+                              modules[alias.asname or alias.name]=stem
+                  elif isinstance(n,ast.ImportFrom) and n.module:
+                      stem=n.module.split('.')[-1]
+                      for alias in n.names:
+                          if alias.name in removed.get(stem,set()):
+                              suspects.append((name,n.lineno,stem,alias.name))
+              for n in ast.walk(tree):
+                  if isinstance(n,ast.Attribute) and isinstance(n.value,ast.Name):
+                      stem=modules.get(n.value.id)
+                      if n.attr in removed.get(stem,set()):
+                          suspects.append((name,n.lineno,stem,n.attr))
+          for suspect in sorted(set(suspects)):
+              print('Possible removed re-export:', *suspect)
+          assert not suspects, 'Review potential removed re-exports'
+          PY
+          result=0
+          if [ "$GROUP" = performance ]; then
+            for pattern in 'test_m410_*.py' 'test_opt_quality*.py' 'test_s23*.py'; do
+              python -m unittest discover -s tools -p "$pattern" -v || result=1
+            done
+            python -m pytest -q tools/test_lto_fat_object.py tools/test_lto_linker_plugin_probe.py || result=1
+          else
+            python - <<'PY' || result=1
+          import os, pathlib, subprocess, sys
+          names=subprocess.check_output(['git','diff','--name-only',os.environ['BASE'],'HEAD','--','*.py'],text=True).splitlines()
+          tests=[n for n in names if pathlib.Path(n).name.startswith('test_') and pathlib.Path(n).parent==pathlib.Path('tools')]
+          print('Changed test modules:',len(tests),flush=True)
+          assert tests
+          sys.exit(subprocess.call([sys.executable,'-m','pytest','-q',*tests]))
+          PY
+          fi
+          exit "$result"
+      - name: Publish result
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ job.status }}
+          GROUP: ${{ matrix.group }}
+        run: |
+          state=failure
+          if [ "$RESULT" = success ]; then state=success; fi
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" -f state="$state" -f context="ruff-split-5/$GROUP" -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
