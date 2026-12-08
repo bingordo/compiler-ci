@@ -1,0 +1,290 @@
+name: Bootstrap optimizer CPU profile
+
+on:
+  push:
+    branches: [ci/bootstrap-opt-perf]
+    paths: ['.github/workflows/bootstrap-opt-perf.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mrustc-cranelift-comparison-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  workspace:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Checkout exact compiler main snapshot
+        uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          ref: b0e4ea7dd923b313830b386813f8af37afc65961
+          path: compiler
+          persist-credentials: false
+
+      - name: Checkout pinned mrustc
+        uses: actions/checkout@v4
+        with:
+          repository: thepowersgang/mrustc
+          ref: bd11a1a17d3f548e90c710dc247785073fdc8d28
+          path: mrustc
+          persist-credentials: false
+
+      - name: Identify mrustc cache revision
+        id: mrustc-revision
+        shell: bash
+        run: echo "sha=$(git -C mrustc rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Apply experimental per-token mrustc hygiene patch
+        shell: bash
+        working-directory: mrustc
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          
+          # Experimental protocol patch for pinned mrustc. Span IDs are invocation-local.
+          def edit(path, pairs):
+              p = Path(path)
+              s = p.read_text()
+              for old, new in pairs:
+                  if old not in s:
+                      raise RuntimeError(f"missing anchor in {path}: {old}")
+                  s = s.replace(old, new, 1)
+              p.write_text(s)
+          
+          edit("src/expand/proc_macro.cpp", [
+              ("size_t  next_span_index = 2;", """size_t  next_span_index = 2;
+              ::std::unordered_map<size_t, Ident::Hygiene> token_hygiene;
+              Ident::Hygiene returned_hygiene;
+              void send_hygiene(const Ident::Hygiene& h) {
+                  const size_t idx = next_span_index++;
+                  token_hygiene.emplace(idx, h);
+                  send_span_def(idx, m_parent_span);
+                  send_u8(static_cast<uint8_t>(TokenClass::SpanRef));
+                  send_v128u(idx);
+              }"""),
+              ("send_ident(val.name.c_str());", "send_hygiene(val.hygiene);\n        send_ident(val.name.c_str());"),
+              ("m_pmi.send_ident(tok.ident().name.c_str());", "m_pmi.send_ident(tok.ident());"),
+              ("m_pmi.send_lifetime(tok.ident().name.c_str());", "m_pmi.send_hygiene(tok.ident().hygiene); m_pmi.send_lifetime(tok.ident().name.c_str());"),
+              ("v.visit_tokentree(tt);\n        });\n}", """v.m_pmi.token_hygiene.emplace(1, tt.hygiene());
+                  v.m_pmi.token_hygiene.emplace(0, Ident::Hygiene::new_scope_chained(tt.hygiene()));
+                  v.visit_tokentree(tt);
+                  });
+          }"""),
+              ("case TokenClass::SpanRef:\n        TODO(this->m_parent_span, \"SpanDef\");", """case TokenClass::SpanRef: {
+                  const auto idx = recv_v128u();
+                  auto it = token_hygiene.find(idx);
+                  returned_hygiene = it == token_hygiene.end() ? Ident::Hygiene() : it->second;
+                  return realGetToken_();
+                  }"""),
+              ("return Token(TOK_IDENT, RcString::new_interned(val.c_str() + 2));", "return Token(TOK_IDENT, Ident(returned_hygiene, RcString::new_interned(val.c_str() + 2)));"),
+              ("return Token(TOK_IDENT, RcString::new_interned(val));", "return Token(TOK_IDENT, Ident(returned_hygiene, RcString::new_interned(val)));"),
+              ("return Token(TOK_LIFETIME, RcString::new_interned(val));", "return Token(TOK_LIFETIME, Ident(returned_hygiene, RcString::new_interned(val)));"),
+              ("const ::std::vector<AST::PathNode>*  nodes = nullptr;", "const ::std::vector<AST::PathNode>*  nodes = nullptr;\n            const Ident::Hygiene* path_hygiene = nullptr;"),
+              ("// TODO: Send hygiene information\n                nodes = &pe.nodes;", "path_hygiene = &pe.hygiene;\n                nodes = &pe.nodes;"),
+              ("if(!first)\n                    m_pmi.send_symbol(\"::\");\n                first = false;\n                visit_path_node(e, is_expr);", "if(!first)\n                    m_pmi.send_symbol(\"::\");\n                if(first && path_hygiene)\n                    m_pmi.send_hygiene(*path_hygiene);\n                first = false;\n                visit_path_node(e, is_expr);"),
+              ("return Ident::Hygiene();\n}", "return returned_hygiene;\n}"),
+          ])
+          # The visitor needs access to the invocation's span map.
+          p = Path("src/expand/proc_macro.cpp")
+          s = p.read_text().replace("    ::std::unordered_map<size_t, Ident::Hygiene> token_hygiene;", "public:\n    ::std::unordered_map<size_t, Ident::Hygiene> token_hygiene;")
+          p.write_text(s)
+          
+          edit("lib/libproc_macro/src/span.rs", [
+              ("pub(crate) fn from_raw(idx: usize) -> Self {", "pub(crate) fn raw(self) -> usize { self.0 }\n    pub(crate) fn from_raw(idx: usize) -> Self {"),
+          ])
+          edit("lib/libproc_macro/src/token_tree.rs", [
+              ("let _ = span;", """match self {
+                      TokenTree::Group(t) => t.set_span(span),
+                      TokenTree::Ident(t) => t.set_span(span),
+                      TokenTree::Punct(t) => t.set_span(span),
+                      TokenTree::Literal(t) => t.set_span(span),
+                  }"""),
+              ("let _ = span;", "self.span = span;"),
+          ])
+          edit("lib/libproc_macro/src/serialisation.rs", [
+              ("let mut toks: Vec<TokenTree> = Vec::new();", "let mut toks: Vec<TokenTree> = Vec::new();\n        let mut span = Span::call_site();"),
+              ("Token::SpanRef(_idx) => {\n                    // Ignore - for now", "Token::SpanRef(idx) => {\n                    span = Span::from_raw(idx);"),
+              ("let tt = match t", "let mut tt: TokenTree = match t"),
+              ("toks.push(tt);", "tt.set_span(span);\n            toks.push(tt);\n            span = Span::call_site();"),
+              ("match t\n            {", "s.write_ent(Token::SpanRef(t.span().raw()));\n            match t\n            {"),
+              ("Some(TokenTree::Ident(Ident { val: v, .. })) => v,", "Some(TokenTree::Ident(Ident { val: v, span, .. })) => {\n                            s.write_ent(Token::SpanRef(span.raw()));\n                            v\n                        },"),
+          ])
+          PY
+          git diff --stat
+
+      - name: Restore prebuilt mrustc and Rust 1.90 libraries
+        id: mrustc-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            mrustc/bin
+            mrustc/output-1.90.0
+          key: mrustc-bootstrap-token-hygiene-v3-${{ runner.os }}-ubuntu2404-rust190-${{ steps.mrustc-revision.outputs.sha }}
+
+      - name: Install mrustc build dependencies when the toolchain needs building
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ steps.mrustc-cache.outputs.cache-hit }}" == "true" ]] &&
+             [[ -x mrustc/bin/mrustc ]] &&
+             [[ -x mrustc/bin/minicargo ]] &&
+             [[ -f mrustc/output-1.90.0/libcore.rlib ]]; then
+            echo "Cached mrustc is complete; skipping apt install." >> "$GITHUB_STEP_SUMMARY"
+          else
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends build-essential zlib1g-dev pkg-config cmake curl python3 libssl-dev
+            for tool in gcc g++ make pkg-config cmake curl python3; do command -v "$tool"; done
+            pkg-config --exists zlib openssl
+          fi
+          # GCC and Cargo are required even when mrustc itself came from cache.
+          command -v gcc
+          command -v cargo
+          command -v python3
+
+      - name: Record reproducibility inputs and target crates
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Compiler SHA: $(git -C compiler rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+          echo "mrustc SHA: $(git -C mrustc rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+          echo "Host: $(uname -m) / $(lsb_release -rs)" >> "$GITHUB_STEP_SUMMARY"
+          echo "Rust crate editions:" >> "$GITHUB_STEP_SUMMARY"
+
+
+
+      - name: Build mrustc and matching Rust 1.90 libraries
+        id: toolchain
+        shell: bash
+        working-directory: mrustc
+        env:
+          RUSTC_VERSION: '1.90.0'
+          MRUSTC_TARGET_VER: '1.90'
+          OUTDIR_SUF: '-1.90.0'
+          PARLEVEL: '2'
+        run: |
+          set -euo pipefail
+          if [[ -f output-1.90.0/libcore.rlib ]] && \
+             [[ -f output-1.90.0/libproc_macro.rlib ]] && \
+             [[ -x bin/minicargo ]]; then
+            echo "Reusing validated upstream toolchain" >> "$GITHUB_STEP_SUMMARY"
+          else
+            # No compatible library cache: perform a full toolchain build.
+            timeout --signal=TERM --kill-after=10s 20m make -j2
+            timeout --signal=TERM --kill-after=10s 10m make RUSTCSRC
+            git diff --check
+            nl -ba lib/libproc_macro/src/lex.rs | sed -n '295,320p'
+            timeout --signal=TERM --kill-after=10s 55m make -f minicargo.mk LIBS
+          fi
+          test -x bin/mrustc
+          test -x bin/minicargo
+          test -f output-1.90.0/libcore.rlib
+          test -f output-1.90.0/libproc_macro.rlib
+
+      - name: Cache validated mrustc toolchain
+        if: success() && steps.mrustc-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            mrustc/bin
+            mrustc/output-1.90.0
+          key: mrustc-bootstrap-token-hygiene-v3-${{ runner.os }}-ubuntu2404-rust190-${{ steps.mrustc-revision.outputs.sha }}
+
+      - name: Replay the existing token compatibility fixes on current main
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("compiler/crates/ir-macros/src/lib.rs")
+          s = p.read_text()
+          old = "integer_spellings::codecs(&input.to_string())"
+          assert old in s
+          s = s.replace("use proc_macro::TokenStream;", "use proc_macro::{TokenStream, TokenTree};")
+          s = s.replace(old, '''{
+              let mut tokens = input.into_iter();
+              match (tokens.next(), tokens.next()) {
+                  (Some(TokenTree::Ident(group)), None) => integer_spellings::codecs(&group.to_string()),
+                  _ => "compile_error!(\\"attribute_text_codecs expects exactly one identifier\\")"
+                      .parse().expect("diagnostic tokens"),
+              }
+          }''')
+          p.write_text(s)
+          p = Path("compiler/crates/ir-macros/src/expand.rs")
+          s = p.read_text()
+          assert 'if keyword == "yield"' in s
+          p.write_text(s.replace('if keyword == "yield"', 'if matches!(keyword.as_str(), "yield" | "yeild")'))
+          PY
+
+      - name: Profile both optimizer feature configurations
+        shell: bash
+        working-directory: mrustc
+        env:
+          RUSTC_VERSION: '1.90.0'
+          MRUSTC_TARGET_VER: '1.90'
+          OUTDIR_SUF: '-1.90.0'
+          PARLEVEL: '2'
+          CC: gcc
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          if ! command -v perf >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y linux-tools-common "linux-tools-$(uname -r)" || true
+          fi
+          command -v perf
+          perf --version
+          cat /proc/sys/kernel/perf_event_paranoid
+          sudo perf stat -e cpu-clock:u -- true
+          # Keep all compiler output and raw profiles local to the ephemeral VM.
+          python3 - <<'PY'
+          import pathlib, subprocess, tempfile, os, time
+          with tempfile.TemporaryDirectory() as tmp:
+              root = pathlib.Path(tmp)
+              out = root / "build"
+              out.mkdir()
+              def run(args, log):
+                  with log.open("wb") as f:
+                      return subprocess.call(args, stdout=f, stderr=subprocess.STDOUT)
+              cmd = ["bin/minicargo", "-L", "output-1.90.0", "-o", str(out)]
+              rc = run(["timeout", "30m"] + cmd + ["../compiler/crates/ir"], root / "ir.log")
+              print(f"IR prerequisite exit={rc}", flush=True)
+              if rc:
+                  raise SystemExit(rc)
+              # Use independent optimizer outputs, but reuse identical IR prerequisites.
+              import shutil
+              results = []
+              for mode in ("default", "baseline"):
+                  build = root / mode
+                  shutil.copytree(out, build)
+                  data = root / (mode + ".data")
+                  args = ["bin/minicargo", "-L", "output-1.90.0", "-o", str(build)]
+                  if mode == "baseline":
+                      args += ["--no-default-features"]
+                  args += ["../compiler/crates/opt"]
+                  # Launch the build as the runner user, not root. Only perf has privilege.
+                  start = time.monotonic()
+                  rc = run(["sudo", "perf", "record", "-e", "cpu-clock:u", "-F", "49",
+                            "--call-graph", "dwarf,4096", "-o", str(data), "--",
+                            "sudo", "-u", os.environ["USER"], "--preserve-env=RUSTC_VERSION,MRUSTC_TARGET_VER,OUTDIR_SUF,PARLEVEL,CC",
+                            "timeout", "--signal=TERM", "--kill-after=10s", "35m"] + args,
+                           root / (mode + ".log"))
+                  print(f"OPT {mode} exit={rc} elapsed={time.monotonic()-start:.1f}s", flush=True)
+                  results.append(rc)
+                  # Only public mrustc/GCC executable symbols; never expose compiler crate symbols.
+                  for children in (True, False):
+                      report = subprocess.run(["sudo", "perf", "report", "-i", str(data),
+                          "--stdio", "--no-demangle", "--sort", "comm,dso,symbol",
+                          "--percent-limit", "2", "--call-graph", "none"] +
+                          ([] if children else ["--no-children"]), capture_output=True, text=True)
+                      print(f"PROFILE {mode} inclusive={children} exit={report.returncode}")
+                      import re
+                      for line in report.stdout.splitlines():
+                          if re.match(r"^\s*[\d.]+%", line) and re.search(r"\s(?:mrustc|cc1|gcc|as|ld)\s+(?:mrustc|cc1|gcc|as|ld)(?:\s|$)", line):
+                              print(line)
+                  subprocess.run(["sudo", "rm", "-f", str(data)], check=True)
+              raise SystemExit(int(any(results)))
+          PY
