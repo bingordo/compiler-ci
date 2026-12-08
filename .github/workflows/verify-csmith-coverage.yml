@@ -2,6 +2,8 @@ name: M10 Csmith unmodified C coverage probe
 
 # A bounded, source-hashed native differential campaign runs every four hours.
 # An explicit nonzero native minimum prevents coverage-only false success.
+# Every scheduled run covers the next disjoint 16-seed UTC window; manual and
+# PR runs keep fixed replay seeds. Source hashes and the seed base are retained.
 # The PR trigger runs the campaign once when this workflow is changed.
 on:
   schedule:
@@ -12,6 +14,11 @@ on:
       - '.github/workflows/verify-csmith-coverage.yml'
   workflow_dispatch:
     inputs:
+      seed_base:
+        description: Starting Csmith seed for manual replay (0 to 4294967295)
+        required: false
+        default: '1'
+        type: string
       seed_count:
         description: Number of unmodified Csmith cases (1-16)
         required: false
@@ -152,7 +159,11 @@ jobs:
           test -x "$RUNNER_TEMP/csmith-bin/compiler-mini-c"
           echo "source_sha=$source_sha" >> "$GITHUB_OUTPUT"
           echo "frontend_sha=$frontend_sha" >> "$GITHUB_OUTPUT"
-          echo "Prebuilt compiler SHA $source_sha, pinned Mini-C SHA $frontend_sha; no private sources rebuilt" >> "$GITHUB_STEP_SUMMARY"
+          current_main="$(git -C compiler rev-parse HEAD)"
+          echo "Published binary compiler SHA: $source_sha; source compiler/main checkout: $current_main; pinned Mini-C SHA: $frontend_sha" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$current_main" != "$source_sha" ]]; then
+            echo "::warning::Csmith ran published Mini-C source $source_sha, not current compiler/main $current_main; publisher refresh pending or source advanced"
+          fi
       - name: Install Csmith 2.3 and independent C compilers
         shell: bash
         run: |
@@ -168,16 +179,33 @@ jobs:
       - name: Generate original Csmith translation units
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          MANUAL_SEED_BASE: ${{ inputs.seed_base || '1' }}
           SEED_COUNT: ${{ inputs.seed_count || '16' }}
           CSMITH_PROFILE: ${{ inputs.profile || 'restricted-observable' }}
         run: |
           set -euo pipefail
           [[ "$SEED_COUNT" =~ ^[0-9]+$ ]]
           (( 10#$SEED_COUNT >= 1 && 10#$SEED_COUNT <= 16 ))
+          # Fixed UTC 4-hour slots give deterministic, disjoint 16-seed
+          # batches over a 512-seed cycle. Github schedule can be delayed,
+          # but the selected seed base and source hashes are logged/archived.
+          # PRs always validate the original baseline; dispatch replays an
+          # explicitly chosen seed window without requiring code changes.
+          if [[ "$EVENT_NAME" == schedule ]]; then
+            slot=$(( ($(date -u +%s) / 14400) % 32 ))
+            seed_base=$(( 1 + 16 * slot ))
+          else
+            [[ "$MANUAL_SEED_BASE" =~ ^[0-9]+$ ]]
+            seed_base=$(( 10#$MANUAL_SEED_BASE ))
+          fi
+          (( seed_base >= 0 && seed_base + 10#$SEED_COUNT <= 4294967296 ))
+          echo "CSMITH_SEED_BASE=$seed_base" | tee "$RUNNER_TEMP/csmith-window.log"
+          echo "Csmith seed window: $seed_base..$(( seed_base + 10#$SEED_COUNT - 1 ))" >> "$GITHUB_STEP_SUMMARY"
           timeout --signal=TERM --kill-after=5s 3m \
             python3 compiler/tools/csmith_probe.py --generate \
               --cases-dir "$RUNNER_TEMP/csmith-cases" \
-              --csmith csmith --seed-base 1 --seed-count "$SEED_COUNT" \
+              --csmith csmith --seed-base "$seed_base" --seed-count "$SEED_COUNT" \
               --profile "$CSMITH_PROFILE" \
             | tee "$RUNNER_TEMP/csmith-generate.log"
       - name: Compare GCC and Clang before testing prebuilt Mini-C
@@ -219,6 +247,7 @@ jobs:
             ${{ runner.temp }}/csmith-cases/
             ${{ runner.temp }}/csmith-results/
             ${{ runner.temp }}/csmith-generate.log
+            ${{ runner.temp }}/csmith-window.log
             ${{ runner.temp }}/csmith-probe.log
           if-no-files-found: ignore
           retention-days: 14
