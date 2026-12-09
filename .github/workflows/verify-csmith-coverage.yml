@@ -3,7 +3,8 @@ name: M10 Csmith unmodified C coverage probe
 # A bounded, source-hashed native differential campaign runs every four hours.
 # An explicit nonzero native minimum prevents coverage-only false success.
 # Every scheduled run covers the next disjoint 16-seed UTC window; manual and
-# PR runs keep fixed replay seeds. Source hashes and the seed base are retained.
+# PR runs keep fixed replay seeds. Build the same exact compiler source
+# tested by the harness; never depend on a separately refreshed binary.
 # The PR trigger runs the campaign once when this workflow is changed.
 on:
   schedule:
@@ -50,8 +51,11 @@ concurrency:
   cancel-in-progress: true
 jobs:
   harness-unit:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    outputs:
+      source_sha: ${{ steps.source.outputs.sha }}
     steps:
       - name: Checkout harness from compiler main
         uses: actions/checkout@v4
@@ -61,6 +65,14 @@ jobs:
           path: compiler
           ssh-key: ${{ secrets.CI_KEY }}
           persist-credentials: false
+      - name: Record exact compiler source
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha="$(git -C compiler rev-parse HEAD)"
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
       - name: Run fail-closed harness unit tests
         shell: bash
         run: |
@@ -95,75 +107,73 @@ jobs:
   coverage-probe:
     needs: harness-unit
     # Run the same native campaign on schedule, dispatch, and same-repository
-    # workflow-update PRs; never expose the private binary key to forks.
+    # workflow-update PRs; never expose the private checkout key to forks.
     if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
-      - name: Checkout exact compiler harness source
+      - name: Checkout exact compiler source tested by the harness
         uses: actions/checkout@v4
         with:
           repository: bingordo/compiler
-          ref: main
+          ref: ${{ needs.harness-unit.outputs.source_sha }}
           path: compiler
           ssh-key: ${{ secrets.CI_KEY }}
-          # Retain this read-only deploy key only for the duration of the
-          # job, so exact published-source SHA can be shallow-fetched.
           persist-credentials: true
           fetch-depth: 1
-          sparse-checkout: |
-            tools/csmith_probe.py
-            tools/test_csmith_probe.py
-            tools/mini-c-driver/Cargo.toml
-      - name: Fetch only the prebuilt Mini-C distribution
-        uses: actions/checkout@v4
-        with:
-          repository: bingordo/compiler
-          ref: expr-rule-gen-binaries
-          path: distribution
-          ssh-key: ${{ secrets.CI_KEY }}
-          persist-credentials: false
-          sparse-checkout: |
-            dist/mini-c-differential
-      - name: Verify SHA-256 and immutable source provenance
+      - name: Identify immutable compiler and frontend source
         id: compiler
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ needs.harness-unit.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          source_sha="$(git -C compiler rev-parse HEAD)"
+          [[ "$source_sha" =~ ^[0-9a-f]{40}$ && "$source_sha" == "$EXPECTED_SHA" ]]
+          frontend_sha="$(PYTHONPATH=compiler/tools python3 -c '
+          from pathlib import Path
+          from csmith_probe import pinned_frontend_revision
+          print(pinned_frontend_revision(Path("compiler/tools/mini-c-driver/Cargo.toml").read_text()))
+          ')"
+          [[ "$frontend_sha" =~ ^[0-9a-f]{40}$ ]]
+          upstream_main="$(git -C compiler ls-remote origin refs/heads/main | cut -f1)"
+          [[ "$upstream_main" == "$source_sha" ]] || {
+            echo "::error::Compiler main advanced before build: selected=$source_sha latest=$upstream_main"
+            exit 1
+          }
+          echo "source_sha=$source_sha" >> "$GITHUB_OUTPUT"
+          echo "frontend_sha=$frontend_sha" >> "$GITHUB_OUTPUT"
+          echo "Compiler source SHA: $source_sha; pinned Mini-C SHA: $frontend_sha" >> "$GITHUB_STEP_SUMMARY"
+      - name: Use public Mini-C Git transport without changing the pin
         shell: bash
         run: |
           set -euo pipefail
-          src=distribution/dist/mini-c-differential
-          (cd "$src" && sha256sum -c sha256.txt)
-          source_sha="$(tr -d '\r\n' < "$src/source-sha.txt")"
-          [[ "$source_sha" =~ ^[0-9a-f]{40}$ ]]
-          # Avoid fetching every branch and tag of the enormous research repo.
-          # Fetch only the exact commit used to build the published binary.
-          git -C compiler fetch --no-tags --depth=1 origin "$source_sha"
-          git -C compiler cat-file -e "$source_sha^{commit}"
-          # The frontend revision must come from the *published compiler
-          # revision*, not a hardcoded or moving main-branch assumption.
-          frontend_sha="$(git -C compiler show "$source_sha:tools/mini-c-driver/Cargo.toml" | python3 -c '
-          import sys
-          sys.path.insert(0,"compiler/tools")
-          from csmith_probe import pinned_frontend_revision
-          print(pinned_frontend_revision(sys.stdin.read()))
-          ')"
-          [[ "$frontend_sha" =~ ^[0-9a-f]{40}$ ]]
-          python3 - "$src/mini-c-differential-linux-x86_64.tar.gz" <<'PY'
-          import sys,tarfile
-          with tarfile.open(sys.argv[1],"r:gz") as tar:
-              members=tar.getmembers()
-              if sorted(m.name for m in members)!=["compiler-mini-c","differential.py"] or any(not m.isfile() for m in members):
-                  raise SystemExit("Unexpected prebuilt bundle content")
+          python3 - <<'PY'
+          from pathlib import Path
+          manifest = Path("compiler/tools/mini-c-driver/Cargo.toml")
+          text = manifest.read_text()
+          old = "ssh://git@github.com/bingordo/mini-c.git"
+          assert text.count(old) == 2, "Mini-C dependency declarations changed"
+          manifest.write_text(text.replace(old, "https://github.com/bingordo/mini-c.git"))
           PY
+      - name: Reuse Rust build cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: compiler/tools/mini-c-driver -> target
+          key: mini-c-csmith-source-v1
+          cache-workspace-crates: 'true'
+      - name: Build exact pinned Mini-C driver
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout --signal=TERM --kill-after=10s 12m cargo build \
+            --manifest-path compiler/tools/mini-c-driver/Cargo.toml \
+            -p compiler-mini-c --bin compiler-mini-c \
+            2>&1 | tee "$RUNNER_TEMP/mini-c-build.log"
           mkdir -p "$RUNNER_TEMP/csmith-bin"
-          tar -xzf "$src/mini-c-differential-linux-x86_64.tar.gz" -C "$RUNNER_TEMP/csmith-bin"
+          cp compiler/tools/mini-c-driver/target/debug/compiler-mini-c "$RUNNER_TEMP/csmith-bin/"
           test -x "$RUNNER_TEMP/csmith-bin/compiler-mini-c"
-          echo "source_sha=$source_sha" >> "$GITHUB_OUTPUT"
-          echo "frontend_sha=$frontend_sha" >> "$GITHUB_OUTPUT"
-          current_main="$(git -C compiler rev-parse HEAD)"
-          echo "Published binary compiler SHA: $source_sha; source compiler/main checkout: $current_main; pinned Mini-C SHA: $frontend_sha" >> "$GITHUB_STEP_SUMMARY"
-          if [[ "$current_main" != "$source_sha" ]]; then
-            echo "::warning::Csmith ran published Mini-C source $source_sha, not current compiler/main $current_main; publisher refresh pending or source advanced"
-          fi
+          sha256sum "$RUNNER_TEMP/csmith-bin/compiler-mini-c" | tee "$RUNNER_TEMP/mini-c-binary-sha256.txt"
       - name: Install Csmith 2.3 and independent C compilers
         shell: bash
         run: |
@@ -176,6 +186,17 @@ jobs:
           test -s "$header"
           echo "CSMITH_INCLUDE=$(dirname "$header")" >> "$GITHUB_ENV"
           echo "Csmith package $version" >> "$GITHUB_STEP_SUMMARY"
+      - name: Reconfirm current-main source before native comparisons
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ steps.compiler.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          current="$(git -C compiler ls-remote origin refs/heads/main | cut -f1)"
+          [[ "$current" =~ ^[0-9a-f]{40}$ && "$current" == "$SOURCE_SHA" ]] || {
+            echo "::error::Compiler main advanced during Csmith preparation; built=$SOURCE_SHA latest=$current"
+            exit 1
+          }
       - name: Generate original Csmith translation units
         shell: bash
         env:
@@ -208,7 +229,7 @@ jobs:
               --csmith csmith --seed-base "$seed_base" --seed-count "$SEED_COUNT" \
               --profile "$CSMITH_PROFILE" \
             | tee "$RUNNER_TEMP/csmith-generate.log"
-      - name: Compare GCC and Clang before testing prebuilt Mini-C
+      - name: Compare GCC and Clang before testing source-built Mini-C
         shell: bash
         env:
           MIN_NATIVE: ${{ inputs.min_native || '1' }}
@@ -249,5 +270,7 @@ jobs:
             ${{ runner.temp }}/csmith-generate.log
             ${{ runner.temp }}/csmith-window.log
             ${{ runner.temp }}/csmith-probe.log
+            ${{ runner.temp }}/mini-c-build.log
+            ${{ runner.temp }}/mini-c-binary-sha256.txt
           if-no-files-found: ignore
           retention-days: 14
