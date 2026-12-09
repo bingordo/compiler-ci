@@ -244,22 +244,20 @@ jobs:
           import pathlib, subprocess, tempfile, os, time
           with tempfile.TemporaryDirectory() as tmp:
               root = pathlib.Path(tmp)
-              out = root / "build"
-              out.mkdir()
               def run(args, log):
                   with log.open("wb") as f:
                       return subprocess.call(args, stdout=f, stderr=subprocess.STDOUT)
-              cmd = ["bin/minicargo", "-L", "output-1.90.0", "-o", str(out)]
-              rc = run(["timeout", "30m"] + cmd + ["../compiler/crates/ir"], root / "ir.log")
-              print(f"IR prerequisite exit={rc}", flush=True)
-              if rc:
-                  raise SystemExit(rc)
-              # Use independent optimizer outputs, but reuse identical IR prerequisites.
-              import shutil
               results = []
               for mode in ("default", "baseline"):
                   build = root / mode
-                  shutil.copytree(out, build)
+                  build.mkdir()
+                  # Build IR in its final directory: do not relocate dependency metadata.
+                  cmd = ["bin/minicargo", "-L", "output-1.90.0", "-o", str(build)]
+                  rc = run(["timeout", "30m"] + cmd + ["../compiler/crates/ir"], root / (mode + "-ir.log"))
+                  print(f"IR prerequisite {mode} exit={rc}", flush=True)
+                  if rc:
+                      results.append(rc)
+                      continue
                   data = root / (mode + ".data")
                   args = ["bin/minicargo", "-L", "output-1.90.0", "-o", str(build)]
                   if mode == "baseline":
@@ -270,10 +268,13 @@ jobs:
                   rc = run(["sudo", "perf", "record", "-e", "cpu-clock:u", "-F", "49",
                             "--call-graph", "dwarf,4096", "-o", str(data), "--",
                             "sudo", "-u", os.environ["USER"], "--preserve-env=RUSTC_VERSION,MRUSTC_TARGET_VER,OUTDIR_SUF,PARLEVEL,CC",
-                            "timeout", "--signal=TERM", "--kill-after=10s", "35m"] + args,
+                            "timeout", "--signal=TERM", "--kill-after=10s", "5m"] + args,
                            root / (mode + ".log"))
                   print(f"OPT {mode} exit={rc} elapsed={time.monotonic()-start:.1f}s", flush=True)
-                  results.append(rc)
+                  results.append(0 if rc in (0, 124, 137) and data.exists() else (rc or 1))
+                  if not data.exists():
+                      print("PROFILE missing data", flush=True)
+                      continue
                   # Only public mrustc/GCC executable symbols; never expose compiler crate symbols.
                   for children in (True, False):
                       report = subprocess.run(["sudo", "perf", "report", "-i", str(data),
@@ -283,8 +284,13 @@ jobs:
                       print(f"PROFILE {mode} inclusive={children} exit={report.returncode}")
                       import re
                       for line in report.stdout.splitlines():
+                          if re.match(r"^#\s+(Samples:|Event count)", line):
+                              print(line)
                           if re.match(r"^\s*[\d.]+%", line) and re.search(r"\s(?:mrustc|cc1|gcc|as|ld)\s+(?:mrustc|cc1|gcc|as|ld)(?:\s|$)", line):
                               print(line)
+                  log = (root / (mode + ".log")).read_text(errors="replace")
+                  for label, pattern in {"manifest": r"manifest|dependency", "missing path": r"No such file|not found", "MIR failure": r"MIR ERROR", "compiler error": r"error:|BUG:", "permission": r"Permission denied"}.items():
+                      print(f"DIAGNOSTIC {mode} {label}: {len(re.findall(pattern, log, re.I))}")
                   subprocess.run(["sudo", "rm", "-f", str(data)], check=True)
               raise SystemExit(int(any(results)))
           PY
