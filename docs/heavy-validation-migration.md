@@ -49,15 +49,18 @@ ABI and GCC differential oracles. Inspect all applicable jobs and logs.
 ### Csmith
 
 [verify-csmith-coverage.yml](../.github/workflows/verify-csmith-coverage.yml)
-still consumes the checksum-verified Mini-C distribution bundle published by
-[compiler's Mini-C publisher](https://github.com/bingordo/compiler/blob/main/.github/workflows/publish-mini-c-differential.yml).
-Do not remove this publisher until the consumer is independently validated
-with a direct exact-source build. Track the freshness/migration work in
-[PR #2941](https://github.com/bingordo/compiler-ci/pull/2941).
+builds the exact compiler main revision used by its harness directly, with
+the pinned public Mini-C dependency. The migration
+[PR #2941](https://github.com/bingordo/compiler-ci/pull/2941) merged after
+[run 48209142467](https://github.com/bingordo/compiler-ci/actions/runs/48209142467)
+passed all 16 native cases with matching GCC and Clang references, zero
+wrong-code results and zero crashes. The old binary publisher is no longer
+needed by this consumer; retirement is tracked in
+[compiler PR #4596](https://github.com/bingordo/compiler/pull/4596).
 The scheduled campaign runs every four hours; report exact compiler and
-frontend SHAs, original source hashes, accepted native cases, failures, and
-seed windows. A stale bundle or zero native acceptance is not current-main
-correctness evidence.
+frontend SHAs, executable checksum, original source hashes, accepted native
+cases, failures and seed windows. A stale source or zero native acceptance
+is not current-main correctness evidence.
 
 ### Expression-rule generator and historical benchmark bundles
 
