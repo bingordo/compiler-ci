@@ -26,242 +26,31 @@ jobs:
           path: compiler
           persist-credentials: false
 
-      - name: Checkout pinned mrustc
-        uses: actions/checkout@v4
-        with:
-          repository: thepowersgang/mrustc
-          ref: bd11a1a17d3f548e90c710dc247785073fdc8d28
-          path: mrustc
-          persist-credentials: false
-
-      - name: Identify mrustc cache revision
-        id: mrustc-revision
+      - name: Download exact prebuilt mrustc bootstrap toolchain
         shell: bash
-        run: echo "sha=$(git -C mrustc rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-
-      - name: Apply experimental per-token mrustc hygiene patch
-        shell: bash
-        working-directory: mrustc
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          
-          # Experimental protocol patch for pinned mrustc. Span IDs are invocation-local.
-          def edit(path, pairs):
-              p = Path(path)
-              s = p.read_text()
-              for old, new in pairs:
-                  if old not in s:
-                      raise RuntimeError(f"missing anchor in {path}: {old}")
-                  s = s.replace(old, new, 1)
-              p.write_text(s)
-          
-          edit("src/expand/proc_macro.cpp", [
-              ("size_t  next_span_index = 2;", """size_t  next_span_index = 2;
-              ::std::unordered_map<size_t, Ident::Hygiene> token_hygiene;
-              Ident::Hygiene returned_hygiene;
-              void send_hygiene(const Ident::Hygiene& h) {
-                  const size_t idx = next_span_index++;
-                  token_hygiene.emplace(idx, h);
-                  send_span_def(idx, m_parent_span);
-                  send_u8(static_cast<uint8_t>(TokenClass::SpanRef));
-                  send_v128u(idx);
-              }"""),
-              ("send_ident(val.name.c_str());", "send_hygiene(val.hygiene);\n        send_ident(val.name.c_str());"),
-              ("m_pmi.send_ident(tok.ident().name.c_str());", "m_pmi.send_ident(tok.ident());"),
-              ("m_pmi.send_lifetime(tok.ident().name.c_str());", "m_pmi.send_hygiene(tok.ident().hygiene); m_pmi.send_lifetime(tok.ident().name.c_str());"),
-              ("v.visit_tokentree(tt);\n        });\n}", """v.m_pmi.token_hygiene.emplace(1, tt.hygiene());
-                  v.m_pmi.token_hygiene.emplace(0, Ident::Hygiene::new_scope_chained(tt.hygiene()));
-                  v.visit_tokentree(tt);
-                  });
-          }"""),
-              ("case TokenClass::SpanRef:\n        TODO(this->m_parent_span, \"SpanDef\");", """case TokenClass::SpanRef: {
-                  const auto idx = recv_v128u();
-                  auto it = token_hygiene.find(idx);
-                  returned_hygiene = it == token_hygiene.end() ? Ident::Hygiene() : it->second;
-                  return realGetToken_();
-                  }"""),
-              ("return Token(TOK_IDENT, RcString::new_interned(val.c_str() + 2));", "return Token(TOK_IDENT, Ident(returned_hygiene, RcString::new_interned(val.c_str() + 2)));"),
-              ("return Token(TOK_IDENT, RcString::new_interned(val));", "return Token(TOK_IDENT, Ident(returned_hygiene, RcString::new_interned(val)));"),
-              ("return Token(TOK_LIFETIME, RcString::new_interned(val));", "return Token(TOK_LIFETIME, Ident(returned_hygiene, RcString::new_interned(val)));"),
-              ("const ::std::vector<AST::PathNode>*  nodes = nullptr;", "const ::std::vector<AST::PathNode>*  nodes = nullptr;\n            const Ident::Hygiene* path_hygiene = nullptr;"),
-              ("// TODO: Send hygiene information\n                nodes = &pe.nodes;", "path_hygiene = &pe.hygiene;\n                nodes = &pe.nodes;"),
-              ("if(!first)\n                    m_pmi.send_symbol(\"::\");\n                first = false;\n                visit_path_node(e, is_expr);", "if(!first)\n                    m_pmi.send_symbol(\"::\");\n                if(first && path_hygiene)\n                    m_pmi.send_hygiene(*path_hygiene);\n                first = false;\n                visit_path_node(e, is_expr);"),
-              ("return Ident::Hygiene();\n}", "return returned_hygiene;\n}"),
-          ])
-          # The visitor needs access to the invocation's span map.
-          p = Path("src/expand/proc_macro.cpp")
-          s = p.read_text().replace("    ::std::unordered_map<size_t, Ident::Hygiene> token_hygiene;", "public:\n    ::std::unordered_map<size_t, Ident::Hygiene> token_hygiene;")
-          p.write_text(s)
-          
-          edit("lib/libproc_macro/src/span.rs", [
-              ("pub(crate) fn from_raw(idx: usize) -> Self {", "pub(crate) fn raw(self) -> usize { self.0 }\n    pub(crate) fn from_raw(idx: usize) -> Self {"),
-          ])
-          edit("lib/libproc_macro/src/token_tree.rs", [
-              ("let _ = span;", """match self {
-                      TokenTree::Group(t) => t.set_span(span),
-                      TokenTree::Ident(t) => t.set_span(span),
-                      TokenTree::Punct(t) => t.set_span(span),
-                      TokenTree::Literal(t) => t.set_span(span),
-                  }"""),
-              ("let _ = span;", "self.span = span;"),
-          ])
-          edit("lib/libproc_macro/src/serialisation.rs", [
-              ("let mut toks: Vec<TokenTree> = Vec::new();", "let mut toks: Vec<TokenTree> = Vec::new();\n        let mut span = Span::call_site();"),
-              ("Token::SpanRef(_idx) => {\n                    // Ignore - for now", "Token::SpanRef(idx) => {\n                    span = Span::from_raw(idx);"),
-              ("let tt = match t", "let mut tt: TokenTree = match t"),
-              ("toks.push(tt);", "tt.set_span(span);\n            toks.push(tt);\n            span = Span::call_site();"),
-              ("match t\n            {", "s.write_ent(Token::SpanRef(t.span().raw()));\n            match t\n            {"),
-              ("Some(TokenTree::Ident(Ident { val: v, .. })) => v,", "Some(TokenTree::Ident(Ident { val: v, span, .. })) => {\n                            s.write_ent(Token::SpanRef(span.raw()));\n                            v\n                        },"),
-          ])
-          PY
-          git diff --stat
-
-      - name: Optimize packed MIR value-state merges without changing lattice semantics
-        shell: bash
-        working-directory: mrustc
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          p = Path("src/mir/check.cpp")
-          s = p.read_text()
-          old = """            for(unsigned int i = 0; i < a.size(); i++)
-                      {
-                          rv |= merge_state(a[i].get(), b[i].get());
-                      }"""
-          # Match the actual source indentation explicitly.
-          old = "            for(unsigned int i = 0; i < a.size(); i++)\n            {\n                rv |= merge_state(a[i].get(), b[i].get());\n            }"
-          new = """            for(size_t i = 0; i < a.v.size(); i++)
-                      {
-                          const uint8_t x = a.v[i], y = b.v[i];
-                          if(x == y) continue;
-                          const unsigned diff = x ^ y;
-                          const unsigned lanes = (diff | (diff >> 1)) & 0x55;
-                          const uint8_t merged = (x & ~(lanes * 3)) | lanes;
-                          rv |= merged != x;
-                          a.v[i] = merged;
-                          b.v[i] = merged;
-                      }"""
-          new = "\n".join(line[10:] if i else line for i, line in enumerate(new.splitlines()))
-          assert s.count(old) == 1
-          # Exhaustively verify all packed inputs with matching padding.
-          for x in range(256):
-              for y in range(256):
-                  xs = [(x >> (2*i)) & 3 for i in range(4)]
-                  ys = [(y >> (2*i)) & 3 for i in range(4)]
-                  if any((u == 3) != (v == 3) for u, v in zip(xs, ys)):
-                      continue
-                  expected = sum((u if u == v else 1) << (2*i) for i, (u,v) in enumerate(zip(xs,ys)))
-                  diff = x ^ y
-                  lanes = (diff | (diff >> 1)) & 0x55
-                  assert ((x & ~(lanes * 3)) | lanes) == expected
-                  assert (expected != x) == any(u != v and u != 1 for u,v in zip(xs,ys))
-          p.write_text(s.replace(old, new))
-          print("Exhaustive packed-state merge equivalence passed")
-          PY
-
-      - name: Index pending MIR worklist entries by block
-        shell: bash
-        working-directory: mrustc
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          p = Path("src/mir/check.cpp")
-          s = p.read_text()
-          # Preserve LIFO order and exact state equality. Only narrow the
-          # duplicate search to entries for the same destination block.
-          edits = [
-              ("    ::std::vector<ToVisit> to_visit_blocks;",
-               "    ::std::vector<ToVisit> to_visit_blocks;\n    ::std::vector<::std::vector<size_t>> pending_by_block(fcn.blocks.size());"),
-              ("        for(const auto& b : to_visit_blocks)\n            if( b.bb == idx && b.state == vs)",
-               "        for(size_t pos : pending_by_block.at(idx))\n            if( to_visit_blocks[pos].state == vs)"),
-              ("        to_visit_blocks.push_back( ToVisit { idx, mv$(src_path), (can_move ? mv$(vs) : ValStates(vs)) } );",
-               "        pending_by_block.at(idx).push_back(to_visit_blocks.size());\n        to_visit_blocks.push_back( ToVisit { idx, mv$(src_path), (can_move ? mv$(vs) : ValStates(vs)) } );"),
-              ("        to_visit_blocks.pop_back();",
-               "        assert(!pending_by_block.at(block).empty());\n        assert(pending_by_block.at(block).back() == to_visit_blocks.size() - 1);\n        pending_by_block.at(block).pop_back();\n        to_visit_blocks.pop_back();"),
-          ]
-          for old, new in edits:
-              assert s.count(old) == 1, old
-              s = s.replace(old, new)
-          p.write_text(s)
-          PY
-
-      - name: Restore prebuilt mrustc and Rust 1.90 libraries
-        id: mrustc-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            mrustc/bin
-            mrustc/output-1.90.0
-          key: mrustc-bootstrap-token-hygiene-v3-packed-merge-index-v2-${{ runner.os }}-ubuntu2404-rust190-${{ steps.mrustc-revision.outputs.sha }}
-
-      - name: Install mrustc build dependencies when the toolchain needs building
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ "${{ steps.mrustc-cache.outputs.cache-hit }}" == "true" ]] &&
-             [[ -x mrustc/bin/mrustc ]] &&
-             [[ -x mrustc/bin/minicargo ]] &&
-             [[ -f mrustc/output-1.90.0/libcore.rlib ]]; then
-            echo "Cached mrustc is complete; skipping apt install." >> "$GITHUB_STEP_SUMMARY"
-          else
-            sudo apt-get update -qq
-            sudo apt-get install -y --no-install-recommends build-essential zlib1g-dev pkg-config cmake curl python3 libssl-dev
-            for tool in gcc g++ make pkg-config cmake curl python3; do command -v "$tool"; done
-            pkg-config --exists zlib openssl
-          fi
-          # GCC and Cargo are required even when mrustc itself came from cache.
-          command -v gcc
-          command -v cargo
-          command -v python3
-
-      - name: Record reproducibility inputs and target crates
-        shell: bash
-        run: |
-          set -euo pipefail
-          echo "Compiler SHA: $(git -C compiler rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
-          echo "mrustc SHA: $(git -C mrustc rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
-          echo "Host: $(uname -m) / $(lsb_release -rs)" >> "$GITHUB_STEP_SUMMARY"
-          echo "Rust crate editions:" >> "$GITHUB_STEP_SUMMARY"
-
-
-
-      - name: Build mrustc and matching Rust 1.90 libraries
-        id: toolchain
-        shell: bash
-        working-directory: mrustc
         env:
-          RUSTC_VERSION: '1.90.0'
-          MRUSTC_TARGET_VER: '1.90'
-          OUTDIR_SUF: '-1.90.0'
-          PARLEVEL: '2'
+          MRUSTC_REVISION: dd034cd79f745c59dfdd62c893615dfbefb197be
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if [[ -f output-1.90.0/libcore.rlib ]] && \
-             [[ -f output-1.90.0/libproc_macro.rlib ]] && \
-             [[ -x bin/minicargo ]]; then
-            echo "Reusing validated upstream toolchain" >> "$GITHUB_STEP_SUMMARY"
-          else
-            # No compatible library cache: perform a full toolchain build.
-            timeout --signal=TERM --kill-after=10s 20m make -j2
-            timeout --signal=TERM --kill-after=10s 10m make RUSTCSRC
-            git diff --check
-            nl -ba lib/libproc_macro/src/lex.rs | sed -n '295,320p'
-            timeout --signal=TERM --kill-after=10s 55m make -f minicargo.mk LIBS
-          fi
+          mkdir -p mrustc
+          # The publisher may still be building this revision. Retry for at most 10 minutes.
+          for attempt in $(seq 1 30); do
+            if gh release download "bootstrap-$MRUSTC_REVISION" --repo bingordo/mrustc --pattern 'mrustc-linux-x64-rust190.tar.gz*' --dir mrustc --clobber; then
+              break
+            fi
+            sleep 20
+          done
+          cd mrustc
+          sha256sum -c mrustc-linux-x64-rust190.tar.gz.sha256
+          tar -xzf mrustc-linux-x64-rust190.tar.gz
+          rm mrustc-linux-x64-rust190.tar.gz*
+          test "$(cat bootstrap-revision)" = "$MRUSTC_REVISION"
           test -x bin/mrustc
           test -x bin/minicargo
           test -f output-1.90.0/libcore.rlib
           test -f output-1.90.0/libproc_macro.rlib
-
-      - name: Cache validated mrustc toolchain
-        if: success() && steps.mrustc-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            mrustc/bin
-            mrustc/output-1.90.0
-          key: mrustc-bootstrap-token-hygiene-v3-packed-merge-index-v2-${{ runner.os }}-ubuntu2404-rust190-${{ steps.mrustc-revision.outputs.sha }}
+          echo "mrustc revision: $MRUSTC_REVISION" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Replay the existing token compatibility fixes on current main
         shell: bash
