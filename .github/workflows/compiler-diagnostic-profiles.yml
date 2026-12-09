@@ -1,0 +1,164 @@
+name: Compiler diagnostic profiles (M3, M4, M6, mem2reg)
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Compiler branch or exact SHA
+        required: true
+        default: main
+        type: string
+      profile:
+        description: Select a profile or run all
+        required: true
+        default: all
+        type: choice
+        options:
+          - all
+          - m3-core
+          - m3-oberon
+          - m3-mini-c
+          - m4-oberon
+          - m4-mini-c
+          - m6
+          - mem2reg
+  pull_request:
+    paths:
+      - '.github/workflows/compiler-diagnostic-profiles.yml'
+permissions:
+  contents: read
+concurrency:
+  group: compiler-diagnostic-profiles-${{ github.event_name == 'pull_request' && github.head_ref || inputs.source_ref || 'main' }}-${{ inputs.profile || 'all' }}
+  cancel-in-progress: true
+jobs:
+  resolve:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+      profiles: ${{ steps.source.outputs.profiles }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: ${{ inputs.source_ref || 'main' }}
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Pin source and profile matrix
+        id: source
+        env:
+          PROFILE: ${{ inputs.profile || 'all' }}
+        run: |
+          set -euo pipefail
+          sha=$(git rev-parse HEAD)
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          case "$PROFILE" in
+            all) profiles='["m3-core","m3-oberon","m3-mini-c","m4-oberon","m4-mini-c","m6","mem2reg"]' ;;
+            m3-core|m3-oberon|m3-mini-c|m4-oberon|m4-mini-c|m6|mem2reg) profiles=$(printf '["%s"]' "$PROFILE") ;;
+            *) exit 1 ;;
+          esac
+          echo "profiles=$profiles" >> "$GITHUB_OUTPUT"
+  profile:
+    needs: resolve
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: ${{ fromJSON(needs.resolve.outputs.profiles) }}
+    env:
+      PROFILE: ${{ matrix.profile }}
+      SOURCE_SHA: ${{ needs.resolve.outputs.sha }}
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      MEMORY_REPETITIONS: '9'
+      M4_REPETITIONS: '7'
+      MEM2REG_REPETITIONS: '9'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: ${{ needs.resolve.outputs.sha }}
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Verify source and record runner baseline
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          mkdir -p profile-results
+          {
+            echo "Source SHA: $SOURCE_SHA"
+            echo "Profile: $PROFILE"
+            rustc --version
+            cargo --version
+            uname -a
+            lscpu
+          } | tee profile-results/environment.txt
+      - name: Configure pinned public frontend access or isolated core workspace
+        run: |
+          set -euo pipefail
+          case "$PROFILE" in
+            m3-core|m6|mem2reg)
+              cat > Cargo.toml <<'EOF'
+          [workspace]
+          resolver = "2"
+          members = ["crates/ir", "crates/opt", "crates/backend", "crates/backend-x86"]
+          EOF
+              ;;
+            *)
+              git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+              ;;
+          esac
+          case "$PROFILE" in
+            m6) echo 'CARGO_INCREMENTAL=0' >> "$GITHUB_ENV" ;;
+            *) echo 'CARGO_INCREMENTAL=1' >> "$GITHUB_ENV" ;;
+          esac
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ endsWith(matrix.profile, 'mini-c') && 'tools/mini-c-driver -> target' || '. -> target' }}
+          key: compiler-diagnostic-profile-${{ matrix.profile }}-v1
+      - name: Execute the original diagnostic tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          measure() {
+            local name=$1
+            shift
+            "$@" 2>&1 | tee "profile-results/$name.log"
+            grep -Eq 'test result: ok\. [1-9][0-9]* passed' "profile-results/$name.log"
+          }
+          case "$PROFILE" in
+            m3-core)
+              measure global-memory cargo test -p compiler-opt --test global_memory_profile -- --ignored --nocapture
+              measure alias-phi cargo test -p compiler-opt --test alias_phi_profile -- --ignored --nocapture
+              ;;
+            m3-oberon)
+              measure oberon-memory cargo test -p compiler --bin compiler oberon_memory_source_profile -- --ignored --nocapture
+              ;;
+            m3-mini-c)
+              measure minic-memory cargo test --manifest-path tools/mini-c-driver/Cargo.toml -p compiler-mini-c --lib memory_source_profile -- --ignored --nocapture
+              ;;
+            m4-oberon)
+              measure oberon-ra cargo test -p compiler --bin compiler oberon_register_allocation_profile -- --ignored --nocapture
+              measure allocator-graph cargo test -p compiler-backend --lib profile_degree_cache_on_dense_interference_graphs -- --ignored --nocapture
+              ;;
+            m4-mini-c)
+              measure minic-ra cargo test --manifest-path tools/mini-c-driver/Cargo.toml -p compiler-mini-c --lib m4_register_allocation_profile -- --ignored --nocapture
+              ;;
+            m6)
+              measure m6-overhead cargo test -p compiler-opt --features typeid-egraph --test m6_overhead --release -- --nocapture
+              ;;
+            mem2reg)
+              measure mem2reg cargo test -p compiler-opt --test mem2reg_profile -- --ignored --nocapture
+              ;;
+            *) exit 1 ;;
+          esac
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: compiler-profile-${{ matrix.profile }}
+          path: profile-results/
+          retention-days: 14
+          if-no-files-found: warn
