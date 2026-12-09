@@ -117,6 +117,49 @@ jobs:
           PY
           git diff --stat
 
+      - name: Optimize packed MIR value-state merges without changing lattice semantics
+        shell: bash
+        working-directory: mrustc
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("src/mir/check.cpp")
+          s = p.read_text()
+          old = """            for(unsigned int i = 0; i < a.size(); i++)
+                      {
+                          rv |= merge_state(a[i].get(), b[i].get());
+                      }"""
+          # Match the actual source indentation explicitly.
+          old = "            for(unsigned int i = 0; i < a.size(); i++)\n            {\n                rv |= merge_state(a[i].get(), b[i].get());\n            }"
+          new = """            for(size_t i = 0; i < a.v.size(); i++)
+                      {
+                          const uint8_t x = a.v[i], y = b.v[i];
+                          if(x == y) continue;
+                          const unsigned diff = x ^ y;
+                          const unsigned lanes = (diff | (diff >> 1)) & 0x55;
+                          const uint8_t merged = (x & ~(lanes * 3)) | lanes;
+                          rv |= merged != x;
+                          a.v[i] = merged;
+                          b.v[i] = merged;
+                      }"""
+          new = "\n".join(line[10:] if i else line for i, line in enumerate(new.splitlines()))
+          assert s.count(old) == 1
+          # Exhaustively verify all packed inputs with matching padding.
+          for x in range(256):
+              for y in range(256):
+                  xs = [(x >> (2*i)) & 3 for i in range(4)]
+                  ys = [(y >> (2*i)) & 3 for i in range(4)]
+                  if any((u == 3) != (v == 3) for u, v in zip(xs, ys)):
+                      continue
+                  expected = sum((u if u == v else 1) << (2*i) for i, (u,v) in enumerate(zip(xs,ys)))
+                  diff = x ^ y
+                  lanes = (diff | (diff >> 1)) & 0x55
+                  assert ((x & ~(lanes * 3)) | lanes) == expected
+                  assert (expected != x) == any(u != v and u != 1 for u,v in zip(xs,ys))
+          p.write_text(s.replace(old, new))
+          print("Exhaustive packed-state merge equivalence passed")
+          PY
+
       - name: Restore prebuilt mrustc and Rust 1.90 libraries
         id: mrustc-cache
         uses: actions/cache/restore@v4
@@ -124,7 +167,7 @@ jobs:
           path: |
             mrustc/bin
             mrustc/output-1.90.0
-          key: mrustc-bootstrap-token-hygiene-v3-${{ runner.os }}-ubuntu2404-rust190-${{ steps.mrustc-revision.outputs.sha }}
+          key: mrustc-bootstrap-token-hygiene-v3-packed-merge-v1-${{ runner.os }}-ubuntu2404-rust190-${{ steps.mrustc-revision.outputs.sha }}
 
       - name: Install mrustc build dependencies when the toolchain needs building
         shell: bash
@@ -192,7 +235,7 @@ jobs:
           path: |
             mrustc/bin
             mrustc/output-1.90.0
-          key: mrustc-bootstrap-token-hygiene-v3-${{ runner.os }}-ubuntu2404-rust190-${{ steps.mrustc-revision.outputs.sha }}
+          key: mrustc-bootstrap-token-hygiene-v3-packed-merge-v1-${{ runner.os }}-ubuntu2404-rust190-${{ steps.mrustc-revision.outputs.sha }}
 
       - name: Replay the existing token compatibility fixes on current main
         shell: bash
