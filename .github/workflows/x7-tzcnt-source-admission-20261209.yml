@@ -1,0 +1,143 @@
+name: X7 TZCNT exact source admission candidate
+on:
+  push:
+    branches: [ci/x7-tzcnt-source-admission-20261209]
+permissions:
+  contents: read
+jobs:
+  tzcnt-source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      COMPILER_SHA: 4138fab28d3e95e9dc52d6173fab9ee1e7e1e5dc
+      INTEL_REV: 35eface1b7ee003a1cda95005ec5fd83de658a64
+      XED_REV: 0bcb6237345c5066726dcc08b3d87928df3b5b26
+      MBUILD_REV: 1b437e409221a2b5703b4d8896baa20d43e4ba1a
+      PARSER_REV: 16260979137c38339743a04b7fd5d9f0fa8a6ee5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: ${{ env.COMPILER_SHA }}
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - name: Verify exact compiler source and offline fixtures
+        run: |
+          set -euo pipefail
+          test "$(git -C compiler rev-parse HEAD)" = "$COMPILER_SHA"
+          python3 -m unittest discover -s compiler/tools -p 'test_x7_ip2_physical_receipt_join.py' -v
+          python3 -m unittest discover -s compiler/tools -p 'test_x86_gp_bitcount_forms.py' -v
+      - uses: ocaml/setup-ocaml@v3
+        with:
+          ocaml-compiler: 5.4.1
+      - name: Build pinned Intel parser and fetch exact Intel instruction corpus
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libgmp-dev pkg-config cmake libz3-dev
+          git clone --filter=blob:none https://github.com/IntelLabs/isa-tools.git /tmp/isa-tools
+          git -C /tmp/isa-tools checkout "$PARSER_REV"
+          git -C /tmp/isa-tools submodule update --init --recursive
+          cp compiler/tools/x86_isl_ast_export.ml compiler/tools/x86_isl_ast_json.ml /tmp/isa-tools/bin/
+          cat >> /tmp/isa-tools/bin/dune <<'EOF'
+          (executable
+           (name x86_isl_ast_export)
+           (modules x86_isl_ast_export x86_isl_ast_json)
+           (libraries libISA yojson))
+          EOF
+          cd /tmp/isa-tools
+          opam install --switch="$GITHUB_WORKSPACE" . --deps-only --yes
+          opam exec --switch="$GITHUB_WORKSPACE" -- dune build bin/x86_isl_ast_export.exe
+          git clone --filter=blob:none --sparse https://github.com/intel/SDM.git /tmp/intel-sdm
+          git -C /tmp/intel-sdm fetch --depth 1 origin "$INTEL_REV"
+          git -C /tmp/intel-sdm checkout "$INTEL_REV"
+          git -C /tmp/intel-sdm sparse-checkout set data/instruction
+          test -s /tmp/intel-sdm/data/instruction/TZCNT.xml
+      - name: Build exact source dependency DAG and prove TZCNT at 32/64 bits
+        run: |
+          set -euo pipefail
+          python3 -m venv /tmp/x7-z3
+          /tmp/x7-z3/bin/pip install --disable-pip-version-check 'z3-solver==4.13.4.0'
+          /tmp/x7-z3/bin/python - <<'PY'
+          import json,sys
+          from pathlib import Path
+          sys.path.insert(0,"compiler/tools")
+          from x86_iform_helper_dependencies import build
+          from x86_iform_proof_work_dag import plan
+          root=Path("/tmp/intel-sdm/data/instruction")
+          index=build(root,shards=8)
+          queue=plan(index,shards=8)
+          Path("/tmp/tzcnt-index.json").write_text(json.dumps(index,sort_keys=True))
+          Path("/tmp/tzcnt-queue.json").write_text(json.dumps(queue,sort_keys=True))
+          PY
+          for bits in 32 64; do
+            /tmp/x7-z3/bin/python compiler/tools/x86_isl_operation_proof_worker.py               --dependency-index /tmp/tzcnt-index.json               --proof-work-queue /tmp/tzcnt-queue.json               --xml-dir /tmp/intel-sdm/data/instruction               --parser /tmp/isa-tools/_build/default/bin/x86_isl_ast_export.exe               --parser-revision "$PARSER_REV" --operation-name TZCNT               --width "$bits" --max-checks 1 --timeout-ms 10000               --jobs 1 --model-jobs 1 --out "/tmp/tzcnt-model-$bits.json"
+          done
+      - name: Regenerate pinned XED inventory
+        run: |
+          set -euo pipefail
+          cd /tmp
+          git clone --filter=blob:none https://github.com/intelxed/xed.git xed
+          git -C xed checkout "$XED_REV"
+          git clone --filter=blob:none https://github.com/intelxed/mbuild.git mbuild
+          git -C mbuild checkout "$MBUILD_REV"
+          cd /tmp/xed
+          ./mfile.py --no-encoder
+          cd /tmp
+          python3 /tmp/xed/pysrc/xed_to_db.py --xed-dgen /tmp/xed/obj/dgen             --out /tmp/tzcnt-xed.json --compact
+          python3 "$GITHUB_WORKSPACE/compiler/tools/import_xed_forms.py"             --xed-json /tmp/tzcnt-xed.json --xed-revision "$XED_REV"             --legacy-forms "$GITHUB_WORKSPACE/compiler/data/x86_encoding_forms.json"             --output /tmp/tzcnt-xed-normalized.json --report /tmp/tzcnt-xed-report.json
+      - name: Join source model, exact XED and existing physical recipe
+        run: |
+          set -euo pipefail
+          /tmp/x7-z3/bin/python - <<'PY'
+          import json,sys
+          from pathlib import Path
+          sys.path.insert(0,"compiler/tools")
+          from x7_ip2_physical_receipt_join import unary_register_form,unary_xed_recipe,bind_unary_value
+          root=Path("compiler")
+          xml=Path("/tmp/intel-sdm/data/instruction/TZCNT.xml").read_bytes()
+          inventory=json.loads(Path("/tmp/tzcnt-xed-normalized.json").read_text())
+          catalog=json.loads((root/"data/x86_encoding_forms.json").read_text())
+          manifest=json.loads((root/"data/x86_gp_bitcount_forms.json").read_text())
+          out=[]
+          for bits in (32,64):
+              source=unary_register_form(xml,"TZCNT_GPRv_GPRv","TZCNT",bits)
+              physical=unary_xed_recipe(source,inventory,catalog,manifest)
+              report=json.loads(Path(f"/tmp/tzcnt-model-{bits}.json").read_text())
+              rows=[r for r in report["operations"] if r.get("operation")=="TZCNT"]
+              assert len(rows)==1,rows
+              bound=bind_unary_value(physical,rows[0])
+              assert bound["candidate_value_equivalence_proven"] is True
+              assert bound["architecture_flag_contract_proven"] is True
+              assert bound["machine_bitcount_kind"]=="Tzcnt"
+              assert bound["feature"]=="BMI1"
+              assert bound["existing_recipe"]==f"TZCNT_R_R_{bits}"
+              assert bound["production_selection_eligible"] is False
+              out.append(bound)
+          Path("/tmp/tzcnt-source-xed-join.json").write_text(json.dumps(out,sort_keys=True,indent=2)+"\n")
+          print("X7_TZCNT_SOURCE_XED_JOIN_PASS",[(r["width"],r["candidate"]["expression"],r["source_flags"]) for r in out])
+          PY
+      - name: Execute existing physical and TypeId TZCNT native oracles
+        working-directory: compiler
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          Path("Cargo.toml").write_text("""[workspace]
+          resolver = "2"
+          members = ["crates/ir", "crates/opt", "crates/backend", "crates/backend-x86"]
+          """)
+          PY
+          cargo test -p compiler-backend-x86 --test x86_bitcount_physical_native --offline -- --nocapture
+          cargo test -p compiler-backend-x86 --test x86_tzcnt_typeid_native --offline -- --nocapture
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: x7-tzcnt-source-admission-candidate
+          retention-days: 14
+          path: |
+            /tmp/tzcnt-model-32.json
+            /tmp/tzcnt-model-64.json
+            /tmp/tzcnt-xed-report.json
+            /tmp/tzcnt-source-xed-join.json
