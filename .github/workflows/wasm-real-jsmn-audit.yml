@@ -296,25 +296,91 @@ jobs:
       - name: Install Csmith and ILP32 reference toolchains
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -qq -y --no-install-recommends csmith libcsmith-dev gcc-multilib clang
+          sudo apt-get install -qq -y --no-install-recommends csmith libcsmith-dev gcc-multilib clang m4
       - name: Probe unchanged observable Csmith programs on Wasm
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p csmith-wasm-audit
           python3 compiler/tools/csmith_probe.py --generate --cases-dir csmith-wasm-audit/cases --seed-base 1 --seed-count 8 --profile restricted-observable
-          pkg_include="$(dirname "$(dpkg -L libcsmith-dev | grep '/csmith[.]h$' | head -n1)")"
+          export CSMITH_HOSTED_INCLUDE="$(dirname "$(dpkg -L libcsmith-dev | grep '/csmith[.]h$' | head -n1)")"
           test "$(git -C csmith-upstream rev-parse HEAD)" = 30dccd73b78652c4719f36572994778a5b233a4e
           export CSMITH_INCLUDE="$PWD/csmith-wasm-audit/runtime"
           mkdir -p "$CSMITH_INCLUDE"
-          cp "$pkg_include/"*.h "$CSMITH_INCLUDE/"
-          # Ubuntu's package omits these dependencies of csmith_minimal.h.
-          # Restore unchanged headers from the exact 2.3.0 upstream tag.
-          for header in custom_stdint_x86.h custom_limits.h; do
-            if [ ! -f "$CSMITH_INCLUDE/$header" ]; then
-              cp "csmith-upstream/runtime/$header" "$CSMITH_INCLUDE/$header"
-            fi
-          done
+          # Retain the entire integer safe-math template, omit only the
+          # floating-point section for this integer-only generation profile.
+          # Missing floating-point helpers remain a compile error.
+          python3 - <<'PY'
+          import pathlib, os, subprocess
+          src=pathlib.Path("csmith-upstream/runtime/safe_math.m4").read_text()
+          marker="dnl safe floating point computation, based on Pascal's suggestion"
+          assert src.count(marker)==1
+          integer=src.split(marker)[0]+"\n#endif\n"
+          out=pathlib.Path(os.environ["CSMITH_INCLUDE"])
+          (out/"safe_math_integer.m4").write_text(integer)
+          with (out/"safe_math.h").open("wb") as file:
+              subprocess.run(["m4",str(out/"safe_math_integer.m4")],stdout=file,check=True)
+          PY
+          cat > "$CSMITH_INCLUDE/csmith.h" <<'EOF'
+          /* Integer-only freestanding adapter for the unchanged Csmith source.
+           * Uses upstream checked integer helpers and the NO_LONGLONG CRC32
+           * algorithm. Hosted upstream CRC is an independent cross-check.
+           */
+          #ifndef RANDOM_RUNTIME_H
+          #define RANDOM_RUNTIME_H
+          #include <stdint.h>
+          #include <limits.h>
+          #define NO_LONGLONG
+          #define STATIC static
+          #define UNDEFINED(x) (x)
+          #define LOG_INDEX
+          #define LOG_EXEC
+          #define FUNC_NAME(x) safe_##x
+          #include "safe_math.h"
+          #undef FUNC_NAME
+          #define _CSMITH_BITFIELD(x) ((x)>32?((x)%32):(x))
+          extern int putchar(int);
+          static uint32_t crc32_tab[256];
+          static uint32_t crc32_context=0xFFFFFFFFU;
+          static void platform_main_begin(void) {}
+          static void crc32_gentab(void) {
+              int i,j;
+              for(i=0;i<256;i++) {
+                  uint32_t crc=(uint32_t)i;
+                  for(j=0;j<8;j++)
+                      crc=(crc&1U)?((crc>>1)^0xEDB88320U):(crc>>1);
+                  crc32_tab[i]=crc;
+              }
+          }
+          static void crc32_byte(uint8_t b) {
+              crc32_context=((crc32_context>>8)&0x00FFFFFFU)^
+                  crc32_tab[(crc32_context^b)&0xFFU];
+          }
+          static void transparent_crc(uint32_t val,char *vname,int flag) {
+              if(flag) putchar('!');
+              crc32_byte((uint8_t)(val>>0));
+              crc32_byte((uint8_t)(val>>8));
+              crc32_byte((uint8_t)(val>>16));
+              crc32_byte((uint8_t)(val>>24));
+          }
+          static void transparent_crc_bytes(char *ptr,int nbytes,char *vname,int flag) {
+              int i;
+              if(flag) putchar('!');
+              for(i=0;i<nbytes;i++) crc32_byte((uint8_t)ptr[i]);
+          }
+          static void platform_main_end(uint32_t crc,int flag) {
+              int shift;
+              if(flag) putchar('!');
+              putchar('c');putchar('h');putchar('e');putchar('c');putchar('k');
+              putchar('s');putchar('u');putchar('m');putchar(' ');putchar('=');putchar(' ');
+              for(shift=28;shift>=0;shift-=4) {
+                  int digit=(int)((crc>>shift)&15U);
+                  putchar(digit<10?'0'+digit:'A'+digit-10);
+              }
+              putchar('\n');
+          }
+          #endif
+          EOF
           printf 'int main(void) { return sizeof(void*) != 4; }\n' > csmith-wasm-audit/abi.c
           for cc in gcc clang; do
             "$cc" -m32 csmith-wasm-audit/abi.c -o "csmith-wasm-audit/$cc-abi"
@@ -330,11 +396,13 @@ jobs:
           manifest=validate_manifest(cases,cases/"manifest.json")
           include=pathlib.Path(os.environ["CSMITH_INCLUDE"])
           assert (include/"csmith.h").is_file()
-          # Official Csmith minimal runtime uses a checksum sum and scalar
-          # putchar instead of variadic printf; same unchanged header and
-          # flags on all three engines. This is a separate coverage profile,
-          # not equivalent to the default CRC runtime.
-          flags=["-DCSMITH_MINIMAL","-DNO_PRINTF","-I"+str(include)]
+          # Use an explicitly named integer-only freestanding adapter, and
+          # independently check it against upstream NO_LONGLONG hosted CRC.
+          flags=["-I"+str(include)]
+          hosted_flags=["-DNO_LONGLONG","-I"+os.environ["CSMITH_HOSTED_INCLUDE"]]
+          def checksum(output):
+              match=re.fullmatch(rb"checksum = ([0-9a-fA-F]{1,8})\n",output)
+              return int(match[1],16) if match else None
           headers={p.name:hashlib.sha256(p.read_bytes()).hexdigest()
                    for p in sorted(include.glob("*.h"))}
           records=[]
@@ -365,19 +433,23 @@ jobs:
                   return result
               def ok(result):
                   return result["status"]=="ok" and result["code"]==0
-              for cc in ("gcc","clang"):
-                  exe=work/cc
-                  result=invoke(cc+"-compile",[cc,"-m32","-std=c11","-O2",*flags,source,"-o",exe],30)
+              for cc, runtime, options in (("gcc","hosted",hosted_flags),("clang","hosted",hosted_flags),
+                                           ("gcc","adapter",flags),("clang","adapter",flags)):
+                  label=cc+"-"+runtime
+                  exe=work/label
+                  result=invoke(label+"-compile",[cc,"-m32","-std=c11","-O2",*options,source,"-o",exe],30)
                   if not ok(result):
                       rec["reference_diagnostic"]=result["stderr"].decode("utf8","replace")[:3000]
                       rec["classification"]="reference-invalid";return rec
-                  result=invoke(cc+"-run",[exe],5)
+                  result=invoke(label+"-run",[exe],5)
                   if not ok(result):
                       rec["classification"]="reference-invalid";return rec
-                  observations.append(result["stdout"])
-              if observations[0]!=observations[1] or not re.fullmatch(rb"checksum = [0-9a-fA-F]+\n",observations[0]):
-                  rec["classification"]="reference-invalid";return rec
-              rec["reference_checksum"]=observations[0].decode().strip()
+                  observations.append(checksum(result["stdout"]))
+              if observations[0] is None or any(v!=observations[0] for v in observations):
+                  rec["classification"]="reference-invalid"
+                  rec["reference_observations"]=observations
+                  return rec
+              rec["reference_checksum"]=f"{observations[0]:08X}"
               wasm=work/"candidate.wasm"
               out=invoke("wasm-compile",[root/"compiler/target/debug/compiler",source,
                    "--language","mini-c","--target","wasm32","--emit","wasm",
@@ -396,7 +468,7 @@ jobs:
                   return rec
               out=invoke("wasm-run",["node","-e",node,wasm],5)
               rec["classification"]=("runtime-failure" if not ok(out)
-                    else "passed" if out["stdout"]==observations[0] else "wrong-code")
+                    else "passed" if checksum(out["stdout"])==observations[0] else "wrong-code")
               return rec
           for row in manifest["cases"]:
               record=run_case(row)
@@ -404,8 +476,8 @@ jobs:
               print("WASM_CSMITH",json.dumps(record),flush=True)
           counts=dict(collections.Counter(r["classification"] for r in records))
           summary={"compiler_sha":subprocess.check_output(["git","-C","compiler","rev-parse","HEAD"],text=True).strip(),
-                   "profile":"restricted-observable","runtime":"CSMITH_MINIMAL+NO_PRINTF",
-                   "reference_abi":"ILP32 (-m32) GCC and Clang",
+                   "profile":"restricted-observable","runtime":"integer-only adapter; upstream NO_LONGLONG CRC32",
+                   "reference_abi":"ILP32 (-m32) GCC and Clang, hosted and freestanding adapter",
                    "runtime_header_sha256":headers,"counts":counts,"records":records,
                    "distinct_reference_checksums":len({r["reference_checksum"] for r in records if "reference_checksum" in r}),
                    "status":"DIFFERENTIAL_PASS" if counts.get("passed",0) and not any(counts.get(k,0) for k in ("wrong-code","runtime-failure","compiler-failure")) else "COVERAGE_ONLY_OR_FAILURE"}
