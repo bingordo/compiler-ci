@@ -188,6 +188,22 @@ jobs:
           import json, os, pathlib, subprocess
           root = pathlib.Path.cwd()
           work = root / "jsmn"
+          # Preserve timeout evidence even when the subprocess never returns.
+          def bounded(stage, argv, *, timeout, **kwargs):
+              try:
+                  return subprocess.run(argv, timeout=timeout, **kwargs)
+              except subprocess.TimeoutExpired as exc:
+                  def decode(value):
+                      return value.decode("utf8","replace") if isinstance(value,bytes) else value or ""
+                  failure={"library":"jsmn","revision":"fdcef3ebf886fa210d14956d3c068a653e76a24e",
+                           "wasm":"timeout","stage":stage,"timeout_seconds":timeout,
+                           "diagnostic":decode(exc.stderr),"partial_stdout":decode(exc.stdout),
+                           "partial_artifact":(work/"probe.wasm").exists()}
+                  (root/"jsmn-audit.json").write_text(json.dumps(failure,indent=2)+"\n")
+                  print(json.dumps(failure,indent=2))
+                  with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as log:
+                      log.write("### jsmn\n\nTimeout: "+stage+"\n")
+                  raise SystemExit(1)
           cases = ["{}", "[]", '{"a":1,"b":[true,false,null]}',
                    '{"nested":{"x":"abc"},"y":-42}', '[0,1,2,3]',
                    '{"unfinished":', '["unterminated', '{"x": [1,2]}',
@@ -222,11 +238,11 @@ jobs:
           harness += 'for(int i=0;i<32;i++) for(int f=0;f<4;f++) printf("%d\\n",probe(c,i,f));\n'
           harness += '} return 0; }\n'
           (work / "oracle.c").write_text(harness)
-          subprocess.run(["gcc","-std=c11","-O2",str(work/"probe.c"),
-                          str(work/"oracle.c"),"-o",str(work/"oracle")],check=True,timeout=60)
-          expected = subprocess.check_output([str(work/"oracle")],text=True,timeout=30)
+          bounded("gcc-compile", ["gcc","-std=c11","-O2",str(work/"probe.c"),
+                          str(work/"oracle.c"),"-o",str(work/"oracle")],check=True,capture_output=True,text=True,timeout=60)
+          expected = bounded("gcc-run",[str(work/"oracle")],check=True,text=True,capture_output=True,timeout=30).stdout
           wasm = work / "probe.wasm"
-          result = subprocess.run([str(root/"compiler/target/debug/compiler"),
+          result = bounded("wasm-compile",[str(root/"compiler/target/debug/compiler"),
               str(work/"probe.c"),"--language","mini-c","--target","wasm32",
               "--emit","wasm","-o",str(wasm)],text=True,capture_output=True,timeout=120)
           report = {"library":"jsmn", "revision":"fdcef3ebf886fa210d14956d3c068a653e76a24e",
@@ -246,7 +262,7 @@ jobs:
             console.log(e.probe(c,-1,0));
             for(let i=0;i<32;i++)for(let f=0;f<4;f++)console.log(e.probe(c,i,f));
           }"""
-              actual = subprocess.run(["node","-e",js,str(wasm),str(len(cases))],
+              actual = bounded("wasm-run",["node","-e",js,str(wasm),str(len(cases))],
                                       text=True,capture_output=True,timeout=30)
               fail = actual.returncode != 0 or actual.stdout != expected
               report["wasm"] = ("runtime_error" if actual.returncode else
@@ -288,6 +304,22 @@ jobs:
           import hashlib, json, os, pathlib, subprocess
           root = pathlib.Path.cwd()
           work = root / "crypto-algorithms"
+          # Preserve timeout evidence even when the subprocess never returns.
+          def bounded(stage, argv, *, timeout, **kwargs):
+              try:
+                  return subprocess.run(argv, timeout=timeout, **kwargs)
+              except subprocess.TimeoutExpired as exc:
+                  def decode(value):
+                      return value.decode("utf8","replace") if isinstance(value,bytes) else value or ""
+                  failure={"library":"B-Con/crypto-algorithms SHA-256","revision":"cfbde48414baacf51fc7c74f275190881f037d32",
+                           "wasm":"timeout","stage":stage,"timeout_seconds":timeout,
+                           "diagnostic":decode(exc.stderr),"partial_stdout":decode(exc.stdout),
+                           "partial_artifact":(work/"wasm_probe.wasm").exists()}
+                  (root/"sha256-audit.json").write_text(json.dumps(failure,indent=2)+"\n")
+                  print(json.dumps(failure,indent=2))
+                  with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as log:
+                      log.write("### B-Con/crypto-algorithms SHA-256\n\nTimeout: "+stage+"\n")
+                  raise SystemExit(1)
           # Exercise both padding branches, full blocks and incremental input.
           cases = [b"", b"abc"] + [b"a" * n for n in (55, 56, 63, 64, 65, 128)]
           src = '#include "sha256.c"\nint probe(int c,int byte) {\n'
@@ -307,18 +339,18 @@ jobs:
           harness += f'for(int c=0;c<{len(cases)};c++){{'
           harness += 'for(int j=0;j<32;j++)printf("%02x",probe(c,j));puts("");}return 0;}\n'
           (work/"wasm_oracle.c").write_text(harness)
-          subprocess.run(["gcc","-std=c11","-O2",str(work/"wasm_probe.c"),
+          bounded("gcc-compile", ["gcc","-std=c11","-O2",str(work/"wasm_probe.c"),
                           str(work/"wasm_oracle.c"),"-o",str(work/"wasm_oracle")],
-                         check=True,timeout=60)
+                         check=True,capture_output=True,text=True,timeout=60)
           expected = [hashlib.sha256(case).hexdigest() for case in cases]
-          gcc = subprocess.check_output([str(work/"wasm_oracle")],text=True,timeout=30).splitlines()
+          gcc = bounded("gcc-run",[str(work/"wasm_oracle")],check=True,text=True,capture_output=True,timeout=30).stdout.splitlines()
           report = {"library":"B-Con/crypto-algorithms SHA-256",
                     "revision":"cfbde48414baacf51fc7c74f275190881f037d32",
                     "cases":len(cases),"gcc":"pass" if gcc==expected else "mismatch"}
           fail = gcc!=expected
           if not fail:
               wasm=work/"wasm_probe.wasm"
-              out=subprocess.run([str(root/"compiler/target/debug/compiler"),
+              out=bounded("wasm-compile",[str(root/"compiler/target/debug/compiler"),
                      str(work/"wasm_probe.c"),"--language","mini-c","--target","wasm32",
                      "--emit","wasm","--wasm-export","probe","-o",str(wasm)],text=True,capture_output=True,timeout=120)
               if out.returncode:
@@ -338,7 +370,7 @@ jobs:
             }
             console.log(hex);
           }"""
-                  actual=subprocess.run(["node","-e",js,str(wasm),str(len(cases))],
+                  actual=bounded("wasm-run",["node","-e",js,str(wasm),str(len(cases))],
                              text=True,capture_output=True,timeout=30)
                   fail=actual.returncode!=0 or actual.stdout.splitlines()!=expected
                   report["wasm"]="runtime_error" if actual.returncode else "mismatch" if fail else "pass"
