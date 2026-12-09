@@ -1,63 +1,130 @@
-# Source-pinned end-to-end C program coverage, not just W9 micro-tests.
-name: Wasm real library audit - jsmn
+# Current-main regression; manual runs may reproduce an exact SHA.
+name: Wasm freestanding regression
 on:
   pull_request:
+    branches: [main]
     paths:
       - '.github/workflows/wasm-real-jsmn-audit.yml'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/wasm-real-jsmn-audit.yml'
+  schedule:
+    - cron: '37 */4 * * *'
   workflow_dispatch:
     inputs:
       compiler_sha:
-        description: 'Exact compiler commit to audit'
-        required: true
+        description: 'Optional exact compiler commit (default main)'
+        required: false
         type: string
 permissions:
   contents: read
+concurrency:
+  group: wasm-regression-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   source-coverage:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+      statuses: write
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
       CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
       CARGO_INCREMENTAL: '0'
     steps:
+      - name: Checkout regression workflow for input identity
+        uses: actions/checkout@v4
+        with:
+          path: harness
+          persist-credentials: false
       - name: Checkout exact compiler source
         uses: actions/checkout@v4
         with:
           repository: bingordo/compiler
-          ref: ${{ inputs.compiler_sha || 'aec7e41a3eb018c436053d9da3a1f2d972b92fdf' }}
+          ref: ${{ inputs.compiler_sha || 'main' }}
           path: compiler
           ssh-key: ${{ secrets.CI_KEY }}
           persist-credentials: false
+      - name: Resolve exact compiler and dependency pins
+        id: source
+        env:
+          REQUESTED: ${{ inputs.compiler_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha="$(git -C compiler rev-parse HEAD)"
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          if [ -n "$REQUESTED" ]; then test "$sha" = "$REQUESTED"; fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          python3 - <<'PY'
+          import os,pathlib,re,tomllib
+          root=pathlib.Path("compiler")
+          d=tomllib.loads((root/"crates/driver/Cargo.toml").read_text())["dependencies"]
+          m=tomllib.loads((root/"tools/mini-c-driver/Cargo.toml").read_text())["dependencies"]
+          pins={"mini":d["mini-c-preprocess"]["rev"],"oberon":d["oberon-front-ir"]["rev"]}
+          assert m["mini-c-syntax"]["rev"]==m["mini-c-sema"]["rev"]==pins["mini"]
+          with open(os.environ["GITHUB_OUTPUT"],"a") as out:
+              for name,sha in pins.items():
+                  assert re.fullmatch(r"[0-9a-f]{40}",sha)
+                  out.write(name+"="+sha+"\n")
+          PY
+          # Include all driver crate dependencies and harness inputs.
+          # Weekly epoch ensures broader coverage even if code is unchanged.
+          week=$(( $(date -u +%s) / 604800 ))
+          fingerprint="$( { git -C compiler ls-tree -r HEAD -- Cargo.toml Cargo.lock rust-toolchain rust-toolchain.toml .cargo crates tools/mini-c-driver tools/csmith_probe.py; sha256sum harness/.github/workflows/wasm-real-jsmn-audit.yml; printf '%s\n' "$week"; } | sha256sum | cut -d' ' -f1)"
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+          echo "week=$week" >> "$GITHUB_OUTPUT"
+          echo "Compiler SHA $sha; Wasm input $fingerprint; week $week" >> "$GITHUB_STEP_SUMMARY"
+      - name: Restore previous successful scheduled input
+        id: receipt
+        if: github.event_name == 'schedule'
+        uses: actions/cache/restore@v4
+        with:
+          path: wasm-regression-receipt.json
+          key: wasm-regression-v1-${{ steps.source.outputs.fingerprint }}
+      - name: Verify unchanged successful input
+        if: steps.receipt.outputs.cache-hit == 'true'
+        env:
+          FINGERPRINT: ${{ steps.source.outputs.fingerprint }}
+        run: |
+          python3 - <<'PY'
+          import os,json,pathlib
+          r=json.loads(pathlib.Path("wasm-regression-receipt.json").read_text())
+          assert r["fingerprint"]==os.environ["FINGERPRINT"] and r["result"]=="success"
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as out:
+              out.write("Unchanged verified inputs: "+r["run"]+" (compiler "+r["compiler_sha"]+")\n")
+          PY
       # Explicit immutable public dependency checkouts eliminate anonymous
       # Cargo Git fetches (which can return HTTP 403 on a fresh runner).
       # The checked cargo rev pins remain unchanged and are verified below.
       - name: Checkout pinned Mini-C frontend source
+        if: steps.receipt.outputs.cache-hit != 'true'
         uses: actions/checkout@v4
         with:
           repository: bingordo/mini-c
-          ref: 2fc0bd4a399d065c6ac64aca5a1e1eec85d43d7f
+          ref: ${{ steps.source.outputs.mini }}
           path: mini-c-pinned
           fetch-depth: 0
           persist-credentials: false
       - name: Checkout pinned Oberon frontend source
+        if: steps.receipt.outputs.cache-hit != 'true'
         uses: actions/checkout@v4
         with:
           repository: bingordo/oberon
-          ref: 2d7e51d1615b3039adc4b3a1248782cee86d5903
+          ref: ${{ steps.source.outputs.oberon }}
           path: oberon-pinned
           fetch-depth: 0
           persist-credentials: false
       - name: Verify pins and isolate production driver
+        if: steps.receipt.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git -C compiler rev-parse HEAD)" = "${{ inputs.compiler_sha || 'aec7e41a3eb018c436053d9da3a1f2d972b92fdf' }}"
-          grep -F '2fc0bd4a399d065c6ac64aca5a1e1eec85d43d7f' compiler/crates/driver/Cargo.toml
-          grep -F '2d7e51d1615b3039adc4b3a1248782cee86d5903' compiler/crates/driver/Cargo.toml
-          test "$(git -C mini-c-pinned rev-parse HEAD)" = "2fc0bd4a399d065c6ac64aca5a1e1eec85d43d7f"
-          grep -F '2fc0bd4a399d065c6ac64aca5a1e1eec85d43d7f' compiler/tools/mini-c-driver/Cargo.toml
-          git -C mini-c-pinned cat-file -e '2fc0bd4a399d065c6ac64aca5a1e1eec85d43d7f^{commit}'
-          test "$(git -C oberon-pinned rev-parse HEAD)" = "2d7e51d1615b3039adc4b3a1248782cee86d5903"
+          test "$(git -C compiler rev-parse HEAD)" = "${{ steps.source.outputs.sha }}"
+          test "$(git -C mini-c-pinned rev-parse HEAD)" = "${{ steps.source.outputs.mini }}"
+          test "$(git -C oberon-pinned rev-parse HEAD)" = "${{ steps.source.outputs.oberon }}"
           # Longest insteadOf prefix wins, preserving the exact Cargo git
           # revision but retrieving source from verified local checkouts.
           git config --global url."file://${GITHUB_WORKSPACE}/mini-c-pinned".insteadOf "ssh://git@github.com/bingordo/mini-c.git"
@@ -68,15 +135,18 @@ jobs:
           python3 --version
           gcc --version | head -1
       - name: Node.js reference WebAssembly engine
+        if: steps.receipt.outputs.cache-hit != 'true'
         uses: actions/setup-node@v4
         with:
           node-version: '22'
       - name: Cache checked source compiler build
+        if: steps.receipt.outputs.cache-hit != 'true'
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: compiler -> target
           key: wasm-w15-short-struct-returns-20261123
       - name: Checkout unchanged jsmn v1.1.0
+        if: steps.receipt.outputs.cache-hit != 'true'
         uses: actions/checkout@v4
         with:
           repository: zserge/jsmn
@@ -84,9 +154,11 @@ jobs:
           path: jsmn
           persist-credentials: false
       - name: Build production compiler
+        if: steps.receipt.outputs.cache-hit != 'true'
         working-directory: compiler
         run: cargo build -p compiler --bin compiler
       - name: Check enum constants and existing integer source regression
+        if: steps.receipt.outputs.cache-hit != 'true'
         working-directory: compiler
         run: |
           cargo test -p compiler --test wasm32_compat_headers -- --nocapture
@@ -107,6 +179,7 @@ jobs:
         id: enum_regression
         continue-on-error: true
       - name: Compare upstream parser token traces against GCC
+        if: steps.receipt.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -191,13 +264,14 @@ jobs:
           raise SystemExit(int(fail))
           PY
       - name: Preserve measured result
-        if: always()
+        if: always() && steps.receipt.outputs.cache-hit != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: jsmn-audit
           path: jsmn-audit.json
           if-no-files-found: warn
       - name: Checkout unchanged upstream SHA-256 implementation
+        if: steps.receipt.outputs.cache-hit != 'true'
         uses: actions/checkout@v4
         with:
           repository: B-Con/crypto-algorithms
@@ -205,7 +279,7 @@ jobs:
           path: crypto-algorithms
           persist-credentials: false
       - name: Audit SHA-256 source against GCC and hashlib
-        if: always()
+        if: always() && steps.receipt.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -280,13 +354,14 @@ jobs:
           raise SystemExit(int(fail))
           PY
       - name: Preserve SHA-256 measured result
-        if: always()
+        if: always() && steps.receipt.outputs.cache-hit != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: sha256-audit
           path: sha256-audit.json
           if-no-files-found: warn
       - name: Checkout matching upstream Csmith runtime headers
+        if: steps.receipt.outputs.cache-hit != 'true'
         uses: actions/checkout@v4
         with:
           repository: csmith-project/csmith
@@ -294,15 +369,21 @@ jobs:
           path: csmith-upstream
           persist-credentials: false
       - name: Install Csmith and ILP32 reference toolchains
+        if: steps.receipt.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -qq -y --no-install-recommends csmith libcsmith-dev gcc-multilib clang m4
+          sudo apt-get install -qq -y --no-install-recommends csmith libcsmith-dev gcc-multilib clang lld m4
       - name: Probe unchanged observable Csmith programs on Wasm
+        if: steps.receipt.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p csmith-wasm-audit
           python3 compiler/tools/csmith_probe.py --generate --cases-dir csmith-wasm-audit/cases --seed-base 1 --seed-count 8 --profile restricted-observable
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            seed_base=$(( 17 + 8 * (${{ steps.source.outputs.week }} % 1024) ))
+            python3 compiler/tools/csmith_probe.py --generate --cases-dir csmith-wasm-audit/exploratory --seed-base "$seed_base" --seed-count 8 --profile restricted-observable
+          fi
           export CSMITH_HOSTED_INCLUDE="$(dirname "$(dpkg -L libcsmith-dev | grep '/csmith[.]h$' | head -n1)")"
           test "$(git -C csmith-upstream rev-parse HEAD)" = 30dccd73b78652c4719f36572994778a5b233a4e
           export CSMITH_INCLUDE="$PWD/csmith-wasm-audit/runtime"
@@ -419,9 +500,12 @@ jobs:
           const result=e.main();
           if(result!==0)throw Error('nonzero main result '+result);
           """
-          def run_case(row):
-              rec={"seed":row["seed"],"source_sha256":row["source_sha256"]}
-              source=cases/row["filename"]
+          baseline={1:"EF4B43C5",2:"FFFFFFFF",3:"4DEC77B0",4:"707FED22",
+                    5:"00000000",6:"36B8CA0A",7:"81ECB463",8:"DEE683EC"}
+          def run_case(row,directory):
+              rec={"seed":row["seed"],"source_sha256":row["source_sha256"],
+                   "baseline":directory==cases}
+              source=directory/row["filename"]
               work=base/str(row["seed"])
               work.mkdir()
               observations=[]
@@ -450,6 +534,21 @@ jobs:
                   rec["reference_observations"]=observations
                   return rec
               rec["reference_checksum"]=f"{observations[0]:08X}"
+              if rec["baseline"] and rec["reference_checksum"]!=baseline[row["seed"]]:
+                  rec["classification"]="baseline-oracle-drift";return rec
+              reference=work/"clang.wasm"
+              result=invoke("clang-wasm-compile",["clang","--target=wasm32","-std=c99","-O2",
+                  "-ffreestanding","-nostdlib","-Wl,--no-entry","-Wl,--export=main",
+                  "-Wl,--allow-undefined",*flags,source,"-o",reference],30)
+              if not ok(result):
+                  rec["classification"]="reference-invalid"
+                  rec["reference_diagnostic"]=result["stderr"].decode("utf8","replace")[:3000]
+                  return rec
+              result=invoke("clang-wasm-run",["node","-e",node,reference],5)
+              if not ok(result) or checksum(result["stdout"])!=observations[0]:
+                  rec["classification"]="reference-invalid"
+                  rec["reference_diagnostic"]=result["stderr"].decode("utf8","replace")[:3000]
+                  return rec
               wasm=work/"candidate.wasm"
               out=invoke("wasm-compile",[root/"compiler/target/debug/compiler",source,
                    "--language","mini-c","--target","wasm32","--emit","wasm",
@@ -470,10 +569,15 @@ jobs:
               rec["classification"]=("runtime-failure" if not ok(out)
                     else "passed" if checksum(out["stdout"])==observations[0] else "wrong-code")
               return rec
-          for row in manifest["cases"]:
-              record=run_case(row)
-              records.append(record)
-              print("WASM_CSMITH",json.dumps(record),flush=True)
+          corpora=[(cases,manifest)]
+          explore=base/"exploratory"
+          if explore.is_dir():
+              corpora.append((explore,validate_manifest(explore,explore/"manifest.json")))
+          for directory,corpus in corpora:
+              for row in corpus["cases"]:
+                  record=run_case(row,directory)
+                  records.append(record)
+                  print("WASM_CSMITH",json.dumps(record),flush=True)
           counts=dict(collections.Counter(r["classification"] for r in records))
           summary={"compiler_sha":subprocess.check_output(["git","-C","compiler","rev-parse","HEAD"],text=True).strip(),
                    "profile":"restricted-observable","runtime":"integer-only adapter; upstream NO_LONGLONG CRC32",
@@ -483,19 +587,52 @@ jobs:
                    "status":"DIFFERENTIAL_PASS" if counts.get("passed",0) and not any(counts.get(k,0) for k in ("wrong-code","runtime-failure","compiler-failure")) else "COVERAGE_ONLY_OR_FAILURE"}
           print("WASM_CSMITH_SUMMARY",json.dumps(summary),flush=True)
           (base/"summary.json").write_text(json.dumps(summary,indent=2)+"\n")
-          if counts.get("reference-invalid",0)==len(records):
-              raise SystemExit("No usable reference program: audit infrastructure is not validated")
+          if sum(r["baseline"] and r["classification"]=="passed" for r in records)!=len(baseline):
+              raise SystemExit("Previously accepted Csmith baseline regressed")
           if any(counts.get(k,0) for k in ("wrong-code","runtime-failure","compiler-failure")):
               raise SystemExit(1)
           PY
       - name: Preserve Csmith corpus and results
-        if: always()
+        if: always() && steps.receipt.outputs.cache-hit != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: wasm-csmith-audit
           path: csmith-wasm-audit/
           if-no-files-found: warn
       - name: Require checked enum and integer regression tests
-        if: always()
+        if: always() && steps.receipt.outputs.cache-hit != 'true'
         run: test "${{ steps.enum_regression.outcome }}" = success
 
+      - name: Write successful scheduled-input receipt
+        if: success() && steps.receipt.outputs.cache-hit != 'true' && github.event_name == 'schedule'
+        env:
+          FINGERPRINT: ${{ steps.source.outputs.fingerprint }}
+          COMPILER_SHA: ${{ steps.source.outputs.sha }}
+        run: |
+          python3 - <<'PY'
+          import os,json,pathlib
+          receipt={"result":"success","fingerprint":os.environ["FINGERPRINT"],
+                   "compiler_sha":os.environ["COMPILER_SHA"],
+                   "run":os.environ["GITHUB_SERVER_URL"]+"/"+os.environ["GITHUB_REPOSITORY"]+"/actions/runs/"+os.environ["GITHUB_RUN_ID"]}
+          pathlib.Path("wasm-regression-receipt.json").write_text(json.dumps(receipt)+"\n")
+          PY
+      - name: Save successful scheduled-input receipt
+        if: success() && steps.receipt.outputs.cache-hit != 'true' && github.event_name == 'schedule'
+        uses: actions/cache/save@v4
+        with:
+          path: wasm-regression-receipt.json
+          key: wasm-regression-v1-${{ steps.source.outputs.fingerprint }}
+      - name: Publish main regression result
+        if: always() && (github.event_name == 'schedule' || github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOB_STATUS: ${{ job.status }}
+          COMPILER_SHA: ${{ steps.source.outputs.sha }}
+        run: |
+          set -euo pipefail
+          state=failure
+          if [ "$JOB_STATUS" = success ]; then state=success; fi
+          gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" \
+            -f state="$state" -f context="Wasm freestanding regression" \
+            -f description="Compiler ${COMPILER_SHA:-unresolved}: $JOB_STATUS" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
