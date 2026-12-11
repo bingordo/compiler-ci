@@ -1,14 +1,14 @@
-name: DAG certificate caching AB 4202
+name: Compiler startup and scaling profile 4202
 on:
   pull_request:
     paths: ['.github/workflows/profile-4202-scaling.yml']
 permissions:
   contents: read
 jobs:
-  compare:
+  scaling:
     if: github.head_ref == 'ci/4202-scaling-profile'
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 40
     steps:
       - uses: webfactory/ssh-agent@v0.9.0
         with:
@@ -17,68 +17,106 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: bingordo/compiler
-          ref: 07e35f80b7f718c03a5cc7ae1aaf2493bf041747
-          fetch-depth: 0
+          ref: b33c2d7431292c5032191d879f15ec2266557e8e
           path: compiler
           ssh-key: ${{ secrets.CI_KEY }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build both exact revisions with shared build cache
+      - name: Build comparable binaries and deterministic inputs
         working-directory: compiler
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG: '2'
         run: |
           set -euxo pipefail
-          root=/tmp/profile4202
-          mkdir -p "$root"
-          git fetch git@github.com:bingordo/compiler.git 258430e76d723c7383b966ce5c3bd37fcead4dba
-          python3 tools/source_compile_corpus.py --out "$root/corpus"
-          for rev in base candidate; do
-            if [ "$rev" = candidate ]; then git checkout --detach 258430e76d723c7383b966ce5c3bd37fcead4dba; fi
-            git rev-parse HEAD | tee "$root/$rev.sha"
-            cargo build -p compiler --bin compiler
-            cp target/debug/compiler "$root/$rev-debug"
-            cargo build --release -p compiler --bin compiler
-            cp target/release/compiler "$root/$rev-release"
-          done
-      - name: Verify instruction matcher and feature legality tests
-        working-directory: compiler
-        run: |
-          set -euxo pipefail
-          cargo test -p compiler-backend-x86 --lib dag_match
-      - name: Compare interleaved wall times and require byte-identical output
+          test "$(git rev-parse HEAD)" = b33c2d7431292c5032191d879f15ec2266557e8e
+          mkdir -p /tmp/profile4202
+          git rev-parse HEAD > /tmp/profile4202/revision.txt
+          rustc -Vv > /tmp/profile4202/rustc.txt
+          lscpu > /tmp/profile4202/cpu.txt
+          cargo build -p compiler --bin compiler
+          cargo build --release -p compiler --bin compiler
+          python3 tools/source_compile_corpus.py --out /tmp/profile4202/corpus
+      - name: Measure fresh processes and replay
         working-directory: compiler
         run: |
           set -euxo pipefail
           python3 - <<'PY'
-          import pathlib, subprocess, statistics, time, json, hashlib
+          import csv, hashlib, json, math, os, pathlib, resource, statistics, subprocess, time
           root=pathlib.Path("/tmp/profile4202")
-          cases=sorted((root/"corpus/mini_c").glob("*.c"))
+          corpus=root/"corpus"
           (root/"minimal.c").write_text("int f(void) { return 1; }\n")
-          cases.insert(0,root/"minimal.c")
-          out=root/"out.o"
-          with (root/"ab.jsonl").open("w") as f:
-              for mode in ("debug","release"):
-                  for src in cases:
-                      samples={"base":[],"candidate":[]}
-                      hashes=set()
-                      for i in range(22):
-                          for rev in (("base","candidate") if i%2==0 else ("candidate","base")):
-                              out.unlink(missing_ok=True)
-                              cmd=[str(root/f"{rev}-{mode}"),str(src),"--target","x86_64","--emit","obj","-o",str(out)]
-                              start=time.perf_counter_ns()
-                              subprocess.run(cmd,check=True,capture_output=True,timeout=120)
-                              ms=(time.perf_counter_ns()-start)/1e6
-                              blob=out.read_bytes()
-                              assert blob.startswith(b"\x7fELF")
-                              hashes.add(hashlib.sha256(blob).hexdigest())
-                              if i>=2: samples[rev].append(ms)
-                      assert len(hashes)==1,(mode,src,hashes)
-                      row=dict(mode=mode,case=src.stem,base_ms=statistics.median(samples["base"]),candidate_ms=statistics.median(samples["candidate"]),samples=samples,object_sha256=next(iter(hashes)))
-                      print(json.dumps(row),flush=True); f.write(json.dumps(row)+"\n"); f.flush()
+          (root/"hello.c").write_text('extern int puts(const char *); int main(void) { return puts("hello"); }\n')
+          cases=[("minimal",root/"minimal.c"),("hello",root/"hello.c")]
+          cases += [(p.stem,p) for p in sorted((corpus/"mini_c").glob("*.c"))]
+          out=root/"output.o"
+          def invoke(cmd, env=None):
+              out.unlink(missing_ok=True)
+              before=resource.getrusage(resource.RUSAGE_CHILDREN)
+              t=time.perf_counter_ns()
+              r=subprocess.run(cmd,capture_output=True,timeout=120,env=env)
+              wall=(time.perf_counter_ns()-t)/1e6
+              after=resource.getrusage(resource.RUSAGE_CHILDREN)
+              cpu=((after.ru_utime-before.ru_utime)+(after.ru_stime-before.ru_stime))*1000
+              if r.returncode: raise RuntimeError(f"{cmd}: {r.stderr.decode(errors='replace')[-3000:]}")
+              blob=out.read_bytes() if out.exists() else b""
+              if "--emit" in cmd and not blob.startswith(b"\x7fELF"): raise RuntimeError("no ELF output")
+              return wall,cpu,hashlib.sha256(blob).hexdigest(),r.stderr
+          with (root/"samples.jsonl").open("w") as f:
+              def measure(profile,target,name,kind,cmd):
+                  samples=[]
+                  for i in range(12):
+                      wall,cpu,digest,_=invoke(cmd)
+                      if i: samples.append((wall,cpu,digest))
+                  assert len({s[2] for s in samples})==1,cmd
+                  row=dict(profile=profile,target=target,case=name,kind=kind,cmd=cmd,samples=samples,median_ms=statistics.median(s[0] for s in samples),p95_ms=sorted(s[0] for s in samples)[math.ceil(.95*len(samples))-1],cpu_ms=statistics.median(s[1] for s in samples))
+                  print({k:row[k] for k in ("profile","target","case","kind","median_ms","p95_ms","cpu_ms")},flush=True)
+                  f.write(json.dumps(row)+"\n"); f.flush()
+              for profile in ("debug","release"):
+                  exe=f"target/{profile}/compiler"
+                  measure(profile,"host","help","startup",[exe,"--help"])
+                  for target in ("x86_64","riscv64"):
+                      flags=["--target",target]+(["--riscv-isa","rv64i"] if target=="riscv64" else [])
+                      for name,src in cases:
+                          cmd=[exe,str(src),*flags,"--emit","obj","-o",str(out)]
+                          try:
+                              measure(profile,target,name,"source",cmd)
+                              if target=="x86_64":
+                                  measure(profile,target,name,"source-O0",cmd+["-O0"])
+                                  if name in ("minimal","branch_chain_48","array_loop_48","call_graph_48"):
+                                      dumps=root/f"{profile}-{name}-ir"
+                                      invoke(cmd+["--dump-ir",str(dumps),"--dump-ir-format","both"])
+                                      ir=dumps/"000_input.irb"
+                                      if not ir.exists(): raise RuntimeError(f"missing input IR: {list(dumps.iterdir())}")
+                                      measure(profile,target,name,"binary-ir",[exe,"--load-ir",str(ir),*flags,"--emit","obj","-o",str(out)])
+                                      _,_,_,stderr=invoke(cmd+["--profile-native-opt"],dict(os.environ,COMPILER_BACKEND_TIME_REPORT="1"))
+                                      (root/f"{profile}-{name}-phases.txt").write_bytes(stderr)
+                                      print(profile,name,"phase-report",stderr.decode(errors="replace")[-8000:],flush=True)
+                          except (RuntimeError,subprocess.TimeoutExpired) as e:
+                              f.write(json.dumps(dict(profile=profile,target=target,case=name,error=str(e)))+"\n"); f.flush()
+                              print("CASE_FAILURE",profile,target,name,str(e),flush=True)
           PY
+      - name: Bounded instruction profiles
+        if: always()
+        working-directory: compiler
+        run: |
+          set -eu
+          sudo apt-get update -qq
+          sudo apt-get install -y valgrind
+          root=/tmp/profile4202
+          for mode in debug release; do
+            for case in array_loop_48 call_graph_48; do
+              src="$root/corpus/mini_c/$case.c"
+              test -f "$src" || continue
+              prefix="$root/$mode-$case"
+              timeout 120s valgrind --tool=callgrind --callgrind-out-file="$prefix.callgrind" "target/$mode/compiler" "$src" --target x86_64 --emit obj -o "$root/profile.o" >"$prefix.log" 2>&1 || echo "PROFILE_FAILED $mode $case" | tee -a "$prefix.log"
+              if test -s "$prefix.callgrind"; then
+                callgrind_annotate --auto=no --inclusive=no --threshold=95 "$prefix.callgrind" >"$prefix.flat.txt"
+                callgrind_annotate --auto=no --inclusive=yes --threshold=95 "$prefix.callgrind" >"$prefix.inclusive.txt"
+              fi
+            done
+          done
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: dag-certificate-ab-4202
-          path: |
-            /tmp/profile4202/*.sha
-            /tmp/profile4202/ab.jsonl
+          name: scaling-profile-4202
+          path: /tmp/profile4202
