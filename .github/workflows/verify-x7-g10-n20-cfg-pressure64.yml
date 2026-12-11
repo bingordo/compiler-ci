@@ -3,6 +3,12 @@ on:
   push:
     branches: [ci/x7-g10-n20-cfg-pressure-64]
   workflow_dispatch:
+    inputs:
+      source_ref:
+        description: 'Compiler branch, tag or 40-hex commit'
+        required: false
+        default: 'main'
+        type: string
 permissions:
   contents: read
 jobs:
@@ -14,13 +20,33 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: bingordo/compiler
-          ref: 58d52af45f225cb78c10c1ac3cfb13b0d319a51a
+          ref: ${{ github.event.inputs.source_ref || 'main' }}
           ssh-key: ${{ secrets.CI_KEY }}
           persist-credentials: false
+      - name: Record exact compiler provenance
+        env:
+          SOURCE_REF: ${{ github.event.inputs.source_ref || 'main' }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/x7-provenance"
+          printf '{"compiler_sha":"%s","source_ref":"%s","run_id":"%s","workflow":"%s"}\n' \
+            "$(git rev-parse HEAD)" "$SOURCE_REF" "$GITHUB_RUN_ID" "$GITHUB_WORKFLOW" \
+            > "$RUNNER_TEMP/x7-provenance/compiler-provenance.json"
+          cat "$RUNNER_TEMP/x7-provenance/compiler-provenance.json" >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload compiler provenance
+        uses: actions/upload-artifact@v4
+        with:
+          name: x7-compiler-provenance-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/x7-provenance/compiler-provenance.json
+          retention-days: 30
+          if-no-files-found: error
       - name: Real verified I64 SSA CFG/phi/stack-spill through GAS/direct ELF
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = 58d52af45f225cb78c10c1ac3cfb13b0d319a51a
+          actual="$(git rev-parse HEAD)"
+          echo "COMPILER_SHA=$actual" | tee -a "$GITHUB_STEP_SUMMARY"
+          expected="${{ github.event.inputs.source_ref || '' }}"
+          if [[ "$expected" =~ ^[0-9a-f]{40}$ ]]; then test "$actual" = "$expected"; fi
           python3 - <<'PY'
           from pathlib import Path
           Path("Cargo.toml").write_text("""[workspace]
@@ -28,14 +54,8 @@ jobs:
           members = ["crates/ir","crates/opt","crates/backend","crates/backend-x86"]
           """)
           PY
-          cargo test -p compiler-backend-x86 --features x7-c-defined-64 \
-            --test x7_g10_n20_cfg_pressure_64_native --offline -- --nocapture
-          cargo test -p compiler-backend-x86 --features x7-c-defined-64 \
-            --test x7_g10_n19_64_native --offline
-          cargo test -p compiler-backend-x86 --features x7-c-defined-64 \
-            --lib x7_late_selector --offline
-          cargo test -p compiler-backend-x86 --no-default-features \
-            --test x7_g10_n15_no_default_fallback --offline
+          cargo test -p compiler-backend-x86 --features x7-c-defined-64 --lib --offline
+          cargo test -p compiler-backend-x86 --no-default-features --lib --offline
           echo X7_G10_N20_CFG64_PRODUCTION_PASS
   full-workspace:
     runs-on: ubuntu-24.04
@@ -45,7 +65,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: bingordo/compiler
-          ref: 58d52af45f225cb78c10c1ac3cfb13b0d319a51a
+          ref: ${{ github.event.inputs.source_ref || 'main' }}
           ssh-key: ${{ secrets.CI_KEY }}
           persist-credentials: false
       - name: Private frontend git access
@@ -61,7 +81,10 @@ jobs:
       - name: Complete workspace, opt-in I64 CFG, disabled baseline
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = 58d52af45f225cb78c10c1ac3cfb13b0d319a51a
+          actual="$(git rev-parse HEAD)"
+          echo "COMPILER_SHA=$actual" | tee -a "$GITHUB_STEP_SUMMARY"
+          expected="${{ github.event.inputs.source_ref || '' }}"
+          if [[ "$expected" =~ ^[0-9a-f]{40}$ ]]; then test "$actual" = "$expected"; fi
           cargo test --workspace
           cargo test -p compiler-backend-x86 --features x7-c-defined-64
           cargo test -p compiler-backend-x86 --no-default-features
