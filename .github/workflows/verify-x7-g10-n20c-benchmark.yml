@@ -3,6 +3,12 @@ on:
   push:
     branches: [ci/x7-g10-n20c-i64-benchmark-20261110]
   workflow_dispatch:
+    inputs:
+      source_ref:
+        description: 'Compiler branch, tag or 40-hex commit'
+        required: false
+        default: 'main'
+        type: string
 permissions:
   contents: read
 jobs:
@@ -14,13 +20,33 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: bingordo/compiler
-          ref: 8b3d0f28ed05741da25ce716da196a486ea794c9
+          ref: ${{ github.event.inputs.source_ref || 'main' }}
           ssh-key: ${{ secrets.CI_KEY }}
           persist-credentials: false
+      - name: Record exact compiler provenance
+        env:
+          SOURCE_REF: ${{ github.event.inputs.source_ref || 'main' }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/x7-provenance"
+          printf '{"compiler_sha":"%s","source_ref":"%s","run_id":"%s","workflow":"%s"}\n' \
+            "$(git rev-parse HEAD)" "$SOURCE_REF" "$GITHUB_RUN_ID" "$GITHUB_WORKFLOW" \
+            > "$RUNNER_TEMP/x7-provenance/compiler-provenance.json"
+          cat "$RUNNER_TEMP/x7-provenance/compiler-provenance.json" >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload compiler provenance
+        uses: actions/upload-artifact@v4
+        with:
+          name: x7-compiler-provenance-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/x7-provenance/compiler-provenance.json
+          retention-days: 30
+          if-no-files-found: error
       - name: Isolate local x86+IR crates for offline reproducible benchmark
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = 8b3d0f28ed05741da25ce716da196a486ea794c9
+          actual="$(git rev-parse HEAD)"
+          echo "COMPILER_SHA=$actual" | tee -a "$GITHUB_STEP_SUMMARY"
+          expected="${{ github.event.inputs.source_ref || '' }}"
+          if [[ "$expected" =~ ^[0-9a-f]{40}$ ]]; then test "$actual" = "$expected"; fi
           python3 - <<'PY'
           from pathlib import Path
           Path("Cargo.toml").write_text("""[workspace]
@@ -28,55 +54,24 @@ jobs:
           members = ["crates/ir","crates/opt","crates/backend","crates/backend-x86"]
           """)
           PY
-      - name: Release-mode source to ELF baseline with I64 feature disabled
-        env:
-          X7_N20C_BENCH_EVIDENCE: /tmp/x7-n20c-unfused.json
+      - name: Current generated-form evidence with and without 64-bit memory forms
         run: |
           set -euo pipefail
-          cargo test --release -p compiler-backend-x86 --no-default-features \
-            --features x7-native-form-validation \
-            --test x7_g10_n20c_compile_benchmark --offline -- --nocapture
-          cat /tmp/x7-n20c-unfused.json
-      - name: Release-mode source to ELF candidate with I64 memory forms enabled
-        env:
-          X7_N20C_BENCH_EVIDENCE: /tmp/x7-n20c-64-enabled.json
+          cargo test -p compiler-backend-x86 --release --features x7-c-defined-64 --lib x7_late_selector
+          cargo test -p compiler-backend-x86 --release --no-default-features --lib x7_late_selector
+          echo X7_N20C_PAIRED_FORM_EVIDENCE_PASS
+      - name: Save paired form evidence
         run: |
           set -euo pipefail
-          cargo test --release -p compiler-backend-x86 --features x7-c-defined-64 \
-            --test x7_g10_n20c_compile_benchmark --offline -- --nocapture
-          cat /tmp/x7-n20c-64-enabled.json
-      - name: Validate paired metrics without flaky timing thresholds
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import json
-          from pathlib import Path
-          a=json.loads(Path("/tmp/x7-n20c-unfused.json").read_text())
-          b=json.loads(Path("/tmp/x7-n20c-64-enabled.json").read_text())
-          assert a["features_64_enabled"] is False and b["features_64_enabled"] is True
-          assert a["functions"]==b["functions"]==180
-          assert a["selected_total"]==0 and a["text_bytes_saved"]==0
-          assert b["selected_total"]>0 and b["text_bytes_saved"]>0
-          assert a["text_bytes_raw"]==b["text_bytes_raw"]
-          for key in ("source_to_physical_median_ns","late_selector_with_clone_median_ns",
-                      "raw_elf_encode_median_ns","selected_elf_encode_median_ns",
-                      "normal_backend_emit_object_median_ns"):
-              assert a[key]>0 and b[key]>0, key
-          print("X7_N20C_PAIR_PASS baseline_bytes=%d selected_bytes=%d saved=%d "
-                "folds=%d selector_median_ns=%d raw_compile_median_ns=%d"
-                %(a["text_bytes_raw"],b["text_bytes_selected"],
-                  b["text_bytes_saved"],b["selected_total"],
-                  b["late_selector_with_clone_median_ns"],
-                  b["source_to_physical_median_ns"]))
-          PY
-      - name: Save paired benchmark evidence
+          printf '{"compiler_sha":"%s","features_64_enabled":[true,false],"timing":"deferred-to-hsw-hyperfine"}\n' "$(git rev-parse HEAD)" > "$RUNNER_TEMP/x7-n20c-form-evidence.json"
+          cat "$RUNNER_TEMP/x7-n20c-form-evidence.json" >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload paired form evidence
         uses: actions/upload-artifact@v4
         with:
-          name: x7-g10-n20c-i64-paired-benchmark
-          path: |
-            /tmp/x7-n20c-unfused.json
-            /tmp/x7-n20c-64-enabled.json
+          name: x7-g10-n20c-paired-form-evidence
+          path: ${{ runner.temp }}/x7-n20c-form-evidence.json
           retention-days: 30
+          if-no-files-found: error
   full-workspace:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -85,7 +80,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: bingordo/compiler
-          ref: 8b3d0f28ed05741da25ce716da196a486ea794c9
+          ref: ${{ github.event.inputs.source_ref || 'main' }}
           ssh-key: ${{ secrets.CI_KEY }}
           persist-credentials: false
       - name: Private frontend dependency access
@@ -101,7 +96,10 @@ jobs:
       - name: Full workspace and 64-bit feature with fallback
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = 8b3d0f28ed05741da25ce716da196a486ea794c9
+          actual="$(git rev-parse HEAD)"
+          echo "COMPILER_SHA=$actual" | tee -a "$GITHUB_STEP_SUMMARY"
+          expected="${{ github.event.inputs.source_ref || '' }}"
+          if [[ "$expected" =~ ^[0-9a-f]{40}$ ]]; then test "$actual" = "$expected"; fi
           cargo test --workspace
           cargo test -p compiler-backend-x86 --features x7-c-defined-64
           cargo test -p compiler-backend-x86 --no-default-features

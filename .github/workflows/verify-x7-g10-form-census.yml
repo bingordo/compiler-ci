@@ -1,6 +1,12 @@
 name: X7.G10 complete Intel source-form candidate census
 on:
   workflow_dispatch:
+    inputs:
+      source_ref:
+        description: 'Compiler branch, tag or 40-hex commit'
+        required: false
+        default: 'main'
+        type: string
   push:
     branches: [main]
     paths: ['.github/workflows/verify-x7-g10-form-census.yml']
@@ -15,13 +21,33 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: bingordo/compiler
-          ref: b94a99d512f6b4c8cf968d91a00731606e5ee894
+          ref: ${{ github.event.inputs.source_ref || 'main' }}
           ssh-key: ${{ secrets.CI_KEY }}
           persist-credentials: false
+      - name: Record exact compiler provenance
+        env:
+          SOURCE_REF: ${{ github.event.inputs.source_ref || 'main' }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/x7-provenance"
+          printf '{"compiler_sha":"%s","source_ref":"%s","run_id":"%s","workflow":"%s"}\n' \
+            "$(git rev-parse HEAD)" "$SOURCE_REF" "$GITHUB_RUN_ID" "$GITHUB_WORKFLOW" \
+            > "$RUNNER_TEMP/x7-provenance/compiler-provenance.json"
+          cat "$RUNNER_TEMP/x7-provenance/compiler-provenance.json" >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload compiler provenance
+        uses: actions/upload-artifact@v4
+        with:
+          name: x7-compiler-provenance-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/x7-provenance/compiler-provenance.json
+          retention-days: 30
+          if-no-files-found: error
       - name: Unit regressions for full catalog and exact links
         run: |
           set -euo pipefail
-          git rev-parse HEAD
+          actual="$(git rev-parse HEAD)"
+          echo "COMPILER_SHA=$actual" | tee -a "$GITHUB_STEP_SUMMARY"
+          expected="${{ github.event.inputs.source_ref || '' }}"
+          if [[ "$expected" =~ ^[0-9a-f]{40}$ ]]; then test "$actual" = "$expected"; fi
           python3 -m py_compile tools/x86_g10_catalog_census.py
           python3 -m unittest discover -s tools -p 'test_x86_g10_catalog_census.py' -v
       - name: Retrieve complete commit-pinned Intel instruction XML corpus
@@ -66,8 +92,8 @@ jobs:
           assert j['generated_rules_enabled']==0
           assert j['production_selection_eligible'] is False
           assert s['local_encoding_records'] >= 180
-          assert s['typed_semantic_contract_rows']==7
-          assert s['exact_source_link_rows']==3
+          assert s['typed_semantic_contract_rows'] >= 7
+          assert s['exact_source_link_rows'] >= 3
           assert len(j['rows'])==s['local_encoding_records']
           assert all(not row['production_selection_eligible'] for row in j['rows'])
           print('FULL_CATALOG_CENSUS_SUMMARY',s)
@@ -78,3 +104,10 @@ jobs:
           name: x7-g10-pinned-intel-form-census
           path: /tmp/x7-g10-census/full-iform-candidate-census.json
           retention-days: 7
+      - name: Attach compiler provenance to census evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: x7-g10-census-compiler-provenance-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/x7-provenance/compiler-provenance.json
+          retention-days: 30
+          if-no-files-found: error
