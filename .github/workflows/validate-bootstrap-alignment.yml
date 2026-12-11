@@ -1,0 +1,60 @@
+name: Exact bootstrap aggregate alignment validation
+on:
+  push:
+    branches: [validate-bootstrap-alignment]
+    paths: ['.github/workflows/validate-bootstrap-alignment.yml']
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: af1e3ecb8a63a8835522142256701bf2175b3576
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/mini-c
+          ref: 9dd05e47bbbea34e8665912347b0446cf44a12c6
+          path: mini-c
+          persist-credentials: false
+      - name: Verify exact compiler and frontend identities
+        run: |
+          set -euo pipefail
+          test "$(git -C compiler rev-parse HEAD)" = "af1e3ecb8a63a8835522142256701bf2175b3576"
+          test "$(git -C mini-c rev-parse HEAD)" = "9dd05e47bbbea34e8665912347b0446cf44a12c6"
+          grep -F '9dd05e47bbbea34e8665912347b0446cf44a12c6' compiler/tools/mini-c-driver/Cargo.toml
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            compiler/tools/mini-c-driver -> target
+            mini-c -> target
+          key: bootstrap-minic-alignment
+      - name: Validate source checked layout
+        working-directory: mini-c
+        run: |
+          timeout --kill-after=10s 8m cargo test -p mini-c-sema --lib aggregate_alignment_uses_shared_tag_and_typename_layout
+      - name: Build native test against exact local frontend checkout
+        working-directory: compiler
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("tools/mini-c-driver/Cargo.toml")
+          s = p.read_text()
+          for crate in ("syntax", "sema"):
+              old = 'mini-c-' + crate + ' = { git = "ssh://git@github.com/bingordo/mini-c.git", rev = "9dd05e47bbbea34e8665912347b0446cf44a12c6" }'
+              new = 'mini-c-' + crate + ' = { path = "../../../mini-c/crates/' + crate + '" }'
+              assert s.count(old) == 1
+              s = s.replace(old, new)
+          p.write_text(s)
+          PY
+          timeout --kill-after=10s 12m cargo test --manifest-path tools/mini-c-driver/Cargo.toml --lib gnu_aggregate_minimum_alignment_preserves_native_storage -- --nocapture
