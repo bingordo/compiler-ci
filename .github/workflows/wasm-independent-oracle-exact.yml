@@ -1,0 +1,113 @@
+# Temporary exact-SHA validation; do not merge.
+name: Wasm independent source oracle validation
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/wasm-independent-oracle-exact.yml'
+permissions:
+  contents: read
+jobs:
+  source-oracle:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - name: Checkout exact compiler source
+        uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: 0bdde5534d7129e09ab0fcb786acf7cdabfd7499
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - name: Resolve exact compiler and dependency pins
+        id: source
+        env:
+          REQUESTED: ${{ inputs.compiler_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha="$(git -C compiler rev-parse HEAD)"
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          test "$sha" = "0bdde5534d7129e09ab0fcb786acf7cdabfd7499"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          python3 - <<'PY'
+          import os,pathlib,re,tomllib
+          root=pathlib.Path("compiler")
+          d=tomllib.loads((root/"crates/driver/Cargo.toml").read_text())["dependencies"]
+          m=tomllib.loads((root/"tools/mini-c-driver/Cargo.toml").read_text())["dependencies"]
+          pins={"mini":d["mini-c-preprocess"]["rev"],"oberon":d["oberon-front-ir"]["rev"]}
+          assert m["mini-c-syntax"]["rev"]==m["mini-c-sema"]["rev"]==pins["mini"]
+          with open(os.environ["GITHUB_OUTPUT"],"a") as out:
+              for name,sha in pins.items():
+                  assert re.fullmatch(r"[0-9a-f]{40}",sha)
+                  out.write(name+"="+sha+"\n")
+          PY
+      - name: Checkout pinned Mini-C frontend source
+        uses: actions/checkout@v4
+        with:
+          repository: bingordo/mini-c
+          ref: ${{ steps.source.outputs.mini }}
+          path: mini-c-pinned
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Checkout pinned Oberon frontend source
+        uses: actions/checkout@v4
+        with:
+          repository: bingordo/oberon
+          ref: ${{ steps.source.outputs.oberon }}
+          path: oberon-pinned
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify pins and isolate production driver
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C compiler rev-parse HEAD)" = "${{ steps.source.outputs.sha }}"
+          test "$(git -C mini-c-pinned rev-parse HEAD)" = "${{ steps.source.outputs.mini }}"
+          test "$(git -C oberon-pinned rev-parse HEAD)" = "${{ steps.source.outputs.oberon }}"
+          # Longest insteadOf prefix wins, preserving the exact Cargo git
+          # revision but retrieving source from verified local checkouts.
+          git config --global url."file://${GITHUB_WORKSPACE}/mini-c-pinned".insteadOf "ssh://git@github.com/bingordo/mini-c.git"
+          git config --global url."file://${GITHUB_WORKSPACE}/oberon-pinned".insteadOf "ssh://git@github.com/bingordo/oberon.git"
+          git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+          # Keep the integrated revision's real workspace membership.
+          rm -f compiler/Cargo.lock
+          python3 --version
+          gcc --version | head -1
+      - name: Node.js reference WebAssembly engine
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Cache checked source compiler build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: compiler -> target
+          key: wasm-w15-short-struct-returns-20261123
+      - name: Offline source coverage tests
+        working-directory: compiler
+        run: python3 -m unittest discover -s tools -p test_wasm_source_coverage.py
+      - name: Build production driver
+        working-directory: compiler
+        run: cargo build -p compiler --bin compiler
+      - name: Require independent source corpus
+        working-directory: compiler
+        run: |
+          python3 tools/wasm-coverage/run.py --wasm-only --compiler target/debug/compiler --baseline tools/wasm-coverage/baseline.json --output wasm-source-report.json
+          python3 - <<'PY'
+          import json
+          s=json.load(open("wasm-source-report.json"))["summary"]
+          assert s["native_checked"] is False and s["native_pass"] is None
+          assert s["gcc_valid"] == s["wasm_pass"] == s["total"], s
+          print(s)
+          PY
+      - name: Retain source coverage
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wasm-source-report
+          path: compiler/wasm-source-report.json
