@@ -1,0 +1,65 @@
+name: Focused bootstrap GCC layout cases
+on:
+  pull_request:
+    paths: ['.github/workflows/probe-bootstrap-gcc-layout-cases.yml']
+permissions:
+  contents: read
+jobs:
+  focused-layout:
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 30
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: af1e3ecb8a63a8835522142256701bf2175b3576
+          path: candidate
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: 299b126233f23dc83238c7da0d9a4524fdbe7055
+          path: harness
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.CI_KEY }}
+      - name: Build exact alignment candidate
+        run: |
+          set -eu
+          test "$(git -C candidate rev-parse HEAD)" = af1e3ecb8a63a8835522142256701bf2175b3576
+          test "$(git -C harness rev-parse HEAD)" = 299b126233f23dc83238c7da0d9a4524fdbe7055
+          bash candidate/tools/configure_github_ssh_host.sh
+          export CARGO_TARGET_DIR="$HOME/.cache/compiler/bootstrap-layout-target"
+          timeout 15m cargo build --manifest-path candidate/tools/mini-c-driver/Cargo.toml --bin compiler-mini-c
+          python3 - "$CARGO_TARGET_DIR/debug/compiler-mini-c" <<'PY'
+          import json, sys
+          from pathlib import Path
+          Path("adapters.json").write_text(json.dumps({"minic": [sys.argv[1], "{source}", "-o", "{object}"]}))
+          PY
+      - name: Fetch pinned GCC compatibility corpus
+        run: |
+          git init gcc-source
+          git -C gcc-source remote add origin https://github.com/gcc-mirror/gcc.git
+          git -C gcc-source sparse-checkout init --cone
+          git -C gcc-source sparse-checkout set gcc/testsuite/gcc.dg/compat
+          timeout 5m git -C gcc-source fetch --depth=1 --filter=blob:none origin 1330eed38849ad186518f609c52bd5651c2bfdc1
+          git -C gcc-source checkout --detach FETCH_HEAD
+      - name: Run focused upstream layout and stack transport tests
+        run: |
+          timeout 8m python3 harness/tests/gcc/gcc_compat_runner.py gcc-source \
+            --work-dir layout-results --adapters adapters.json \
+            --prefix pr83487-1 --compat-layout \
+            --layout-case-id 129 --layout-case-id 216 --layout-case-id 258 \
+            --layout-case-id 551 --layout-case-id 965 \
+            --compiler-sha af1e3ecb8a63a8835522142256701bf2175b3576
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bootstrap-focused-gcc-layout
+          path: layout-results/
+          retention-days: 7
