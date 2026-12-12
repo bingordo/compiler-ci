@@ -76,6 +76,54 @@ jobs:
             --layout-case-id 129 --layout-case-id 216 --layout-case-id 258 \
             --layout-case-id 551 --layout-case-id 965 \
             --compiler-sha 58558034b3d349ffc34a952233b35493e1369a68
+      - name: Fixed-argument ABI witnesses derived from five GCC cases
+        run: |
+          set -eu
+          mkdir -p layout-results/fixed-argument
+          cd layout-results/fixed-argument
+          python3 - <<'PY'
+          from pathlib import Path
+          cases = [
+              (129, "unsigned char a __attribute__((aligned(8)));", 8, 8, "v.a=223;", "v.a==223"),
+              (216, "_Bool a; signed char b __attribute__((aligned(8)));", 16, 8, "v.a=1; v.b=-76;", "v.a==1 && v.b==-76"),
+              (258, "struct { signed char b; } __attribute__((aligned(8))) a[3];", 24, 8, "v.a[2].b=104;", "v.a[2].b==104"),
+              (551, "struct { struct { int c __attribute__((aligned(4))); } __attribute__((aligned(8))) b[1]; } a;", 8, 8, "v.a.b[0].c=-1413608767;", "v.a.b[0].c==-1413608767"),
+              (965, "unsigned int a; struct __attribute__((aligned(8))) { char c; } b; void *d __attribute__((aligned(8))); short e[3];", 32, 8, "v.a=3773389308U; v.b.c=57; v.d=&anchor; v.e[2]=-5803;", "v.a==3773389308U && v.b.c==57 && v.d==&anchor && v.e[2]==-5803"),
+          ]
+          for n, members, size, align, init, check in cases:
+              d = Path(str(n))
+              d.mkdir(exist_ok=True)
+              decl = "struct S { "+members+" }; extern int anchor; struct S echo(struct S v);\n"
+              layout = f"typedef char size_check[sizeof(struct S)=={size}?1:-1]; typedef char align_check[_Alignof(struct S)=={align}?1:-1];\n"
+              (d/"caller.c").write_text(decl+layout+"int anchor; int main(void) { struct S v; "+init+" v=echo(v); return !("+check+"); }\n")
+              (d/"callee.c").write_text(decl+layout+"struct S echo(struct S v) { return v; }\n")
+          PY
+          compiler="$RUNNER_TEMP/bootstrap-layout-target/debug/compiler-mini-c"
+          for d in 129 216 258 551 965; do
+            (
+              cd "$d"
+              for opt in 0 2; do
+                gcc -O"$opt" -fno-pie -c caller.c -o caller.gcc.o
+                gcc -O"$opt" -fno-pie -c callee.c -o callee.gcc.o
+                gcc -no-pie caller.gcc.o callee.gcc.o -o oracle
+                ./oracle
+                for role in caller callee; do
+                  other=caller
+                  if test "$role" = caller; then other=callee; fi
+                  if "$compiler" "$role.c" -o "$role.minic.o" >"$role.O$opt.log" 2>&1; then
+                    if gcc -no-pie "$role.minic.o" "$other.gcc.o" -o mixed && ./mixed; then
+                      echo "$d O$opt $role PASS"
+                    else
+                      echo "$d O$opt $role ABI_FAILURE"
+                    fi
+                  else
+                    echo "$d O$opt $role COMPILE_REJECTED"
+                    cat "$role.O$opt.log"
+                  fi
+                done
+              done
+            )
+          done
       - uses: actions/upload-artifact@v4
         if: always()
         with:
