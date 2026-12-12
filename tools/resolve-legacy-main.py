@@ -113,4 +113,33 @@ def reconcile_sccp(s):
         s=s.replace("| Op::CallDirectTyped { .. }\n    )","| Op::CallDirectTyped { .. } | Op::CallDirectRequired { .. }\n    )",1)
     return s
 modify("crates/opt/src/sccp_solver.rs",reconcile_sccp)
+# The original native staged patch introduces five new fixture constructors
+# from before source locations became mandatory. Do not rewrite existing
+# constructors or production locations; initialize only these test values.
+for path, changes in {
+    "crates/ir/tests/typed_verifier_generated.rs": [
+        ("TypedInstruction { id: v(n), ty, op }",
+         "TypedInstruction { loc: Default::default(), id: v(n), ty, op }"),
+        ("TypedInstruction { id: v(b+3), ty: ResultType::Value(I32), op: Op::LoadTyped",
+         "TypedInstruction { loc: Default::default(), id: v(b+3), ty: ResultType::Value(I32), op: Op::LoadTyped"),
+    ],
+    "crates/ir/tests/typed_verifier_parity.rs": [
+        ("TypedInstruction { id: v(id), ty, op }",
+         "TypedInstruction { loc: Default::default(), id: v(id), ty, op }"),
+    ],
+    "crates/opt/tests/support/alive_lite_memory.rs": [
+        ("Instruction{id:id(10),ty:ResultType::Value(I64),op:Op::LoadTyped",
+         "Instruction{loc:Default::default(),id:id(10),ty:ResultType::Value(I64),op:Op::LoadTyped"),
+        ("Instruction{id:id(6),ty:ResultType::Value(I64),op:Op::LoadTyped",
+         "Instruction{loc:Default::default(),id:id(6),ty:ResultType::Value(I64),op:Op::LoadTyped"),
+    ],
+}.items():
+    def add_locations(source):
+        for old,new in changes:
+            if old in source:
+                source=replace_exact(source,old,new)
+            elif new not in source:
+                raise RuntimeError("Unreviewed fixture constructor: "+path)
+        return source
+    modify(path,add_locations)
 print("RESOLVED_PATH_COUNT",len(stages))
