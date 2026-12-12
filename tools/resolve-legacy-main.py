@@ -142,4 +142,13 @@ for path, changes in {
                 raise RuntimeError("Unreviewed fixture constructor: "+path)
         return source
     modify(path,add_locations)
+# Clean only the three whitespace regressions reported by git diff --check.
+modify("crates/ir/src/lib.rs",lambda s: s.replace(
+    "Op::AtomicLoad {address:value,..}  \n",
+    "Op::AtomicLoad {address:value,..}\n"))
+modify("crates/ir/src/semantics.rs",lambda s: s.replace(
+    "Op::Fp(crate::native_fp_vector_semantics::FpOp::Load { .. }) \n",
+    "Op::Fp(crate::native_fp_vector_semantics::FpOp::Load { .. })\n").replace(
+    "Op::Fp(crate::native_fp_vector_semantics::FpOp::Store { .. }) \n",
+    "Op::Fp(crate::native_fp_vector_semantics::FpOp::Store { .. })\n"))
 print("RESOLVED_PATH_COUNT",len(stages))
