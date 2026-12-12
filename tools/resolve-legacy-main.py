@@ -388,4 +388,67 @@ modify("tools/mini-c-driver/tests/unit/lib.rs",migrate_minic_unit)
 for path in ["unit/aggregate_call.rs","unit/aggregate_entry.rs","unit/native_bulk_memcpy_capability.rs"]:
     modify("tools/mini-c-driver/tests/"+path,migrate_minic_patterns)
 
+
+# Restore the width predicates of the original aggregate ABI fixtures.
+# Keep the same call symbols, argument counts and actual argument homes.
+def aggregate_entry_widths(s):
+    s=replace_exact(s,"use compiler_ir::Op;", """use compiler_ir::Op;
+use compiler_ir::typed_ssa::{ResultType,TypedFunction};
+use compiler_ir::types::{TypeKind,TypeTable};
+fn wide_stores<'a>(f:&'a TypedFunction,types:&TypeTable)->Vec<&'a Op> {
+    let values:std::collections::HashMap<_,_>=f.blocks.iter().flat_map(|b|
+        b.params.iter().map(|p|(p.id,p.ty)).chain(b.instructions.iter().filter_map(|i|
+            match i.ty {ResultType::Value(t)=>Some((i.id,t)),_=>None}))).collect();
+    f.blocks[0].instructions.iter().map(|i|&i.op).filter(|op|
+        matches!(op,Op::StoreTyped{value,..} if values.get(value).and_then(|t|types.get(*t))
+            ==Some(TypeKind::Integer(64)))).collect()
+}""")
+    s=replace_exact(s,"""let arm_stores=af.blocks[0].instructions.iter().map(|i|&i.op)
+        .filter(|op|matches!(op,Op::StoreTyped{..})).collect::<Vec<_>>();
+    let x86_stores=xf.blocks[0].instructions.iter().map(|i|&i.op)
+        .filter(|op|matches!(op,Op::StoreTyped{..})).collect::<Vec<_>>();""",
+        """let arm_stores=wide_stores(af,&arm.types);
+    let x86_stores=wide_stores(xf,&x86.types);""")
+    s=replace_exact(s,"""assert!(matches!(f.blocks[0].instructions.iter().map(|i|&i.op)
+        .rev().find(|op|matches!(op,Op::StoreTyped{..}))),
+        Some(Op::StoreTyped{value:v,..}) if *v==f.blocks[0].params[10].id));""",
+        """assert!(matches!(wide_stores(f,&arm.types).last(),
+        Some(Op::StoreTyped{value:v,..}) if *v==f.blocks[0].params[10].id));""")
+    s=s.replace('if symbol=="probe" && args.len()==2)))','if symbol=="probe" && args.len()==2) && matches!(i.ty,ResultType::Value(t) if module.types.get(t)==Some(TypeKind::Integer(64)))));')
+    s=s.replace('Op::CallDirectTyped{symbol,args} if symbol=="probe"=>Some(args),',
+        'Op::CallDirectTyped{symbol,args} if symbol=="probe" && matches!(i.ty,ResultType::Value(t) if arm.types.get(t)==Some(TypeKind::Integer(64)))=>Some(args),')
+    s=s.replace('if v==f.blocks[0].params[7].id)));','if v==f.blocks[0].params[7].id) && matches!(i.ty,ResultType::Value(t) if arm.types.get(t)==Some(TypeKind::Integer(64)))));')
+    return s
+modify("tools/mini-c-driver/tests/unit/aggregate_entry.rs",aggregate_entry_widths)
+
+def aggregate_call_widths(s):
+    s=replace_exact(s,"use crate::lower_source_native_typeid;",
+        """use crate::lower_source_native_typeid;
+fn integer_result(i:&compiler_ir::typed_ssa::TypedInstruction,
+    types:&compiler_ir::types::TypeTable,bits:u16)->bool {
+    matches!(i.ty,compiler_ir::typed_ssa::ResultType::Value(t)
+        if types.get(t)==Some(compiler_ir::types::TypeKind::Integer(bits)))
+}""")
+    s=s.replace('Op::CallDirectTyped{symbol,args} if symbol=="sum_pair"=>Some(args.len()),',
+        'Op::CallDirectTyped{symbol,args} if symbol=="sum_pair" && integer_result(i,&module.types,64)=>Some(args.len()),')
+    s=replace_exact(s,"""let ops=module.functions.iter().flat_map(|f|&f.blocks)
+        .flat_map(|b|&b.instructions).map(|i|&i.op).collect::<Vec<_>>();
+    assert!(ops.iter().any(|o|matches!(o,Op::CallDirectTyped{symbol,args}
+        if symbol=="weighted" && args.len()==2)));
+    assert!(ops.iter().any(|o|matches!(o,Op::LoadTyped{..})));""",
+        """let ops=module.functions.iter().flat_map(|f|&f.blocks)
+        .flat_map(|b|&b.instructions).collect::<Vec<_>>();
+    assert!(ops.iter().any(|i|matches!(&i.op,Op::CallDirectTyped{symbol,args}
+        if symbol=="weighted" && args.len()==2) && integer_result(i,&module.types,64)));
+    assert!(ops.iter().any(|i|matches!(i.op,Op::LoadTyped{..}) && integer_result(i,&module.types,32)));""")
+    s=s.replace('if symbol=="weighted" {\n                // 5 leading GP scalars',
+        'if symbol=="weighted" {\n                assert!(integer_result(inst,&module.types,64));\n                // 5 leading GP scalars')
+    s=s.replace('if symbol=="narrow" && args.len()==2)).count();',
+        'if symbol=="narrow" && args.len()==2) && integer_result(i,&module.types,32)).count();')
+    s=s.replace('matches!(&i.op,Op::StoreTyped{..})),\n            "{name}: eightbyte',
+        'matches!(&i.op,Op::StoreTyped{value,..} if *value==callee.blocks[0].params[0].id)\n            && module.types.get(callee.blocks[0].params[0].ty)==Some(compiler_ir::types::TypeKind::Integer(64))),\n            "{name}: eightbyte')
+    s=s.replace('if symbol=="modify" && args.len()==2)),','if symbol=="modify" && args.len()==2) && integer_result(i,&module.types,32)),')
+    return s
+modify("tools/mini-c-driver/tests/unit/aggregate_call.rs",aggregate_call_widths)
+
 print("RESOLVED_PATH_COUNT",len(stages))
