@@ -410,7 +410,7 @@ fn wide_stores<'a>(f:&'a TypedFunction,types:&TypeTable)->Vec<&'a Op> {
         """let arm_stores=wide_stores(af,&arm.types);
     let x86_stores=wide_stores(xf,&x86.types);""")
     s=replace_exact(s,"""assert!(matches!(f.blocks[0].instructions.iter().map(|i|&i.op)
-        .rev().find(|op|matches!(op,Op::StoreTyped{..}))),
+        .rev().find(|op|matches!(op,Op::StoreTyped{..})),
         Some(Op::StoreTyped{value:v,..}) if *v==f.blocks[0].params[10].id));""",
         """assert!(matches!(wide_stores(f,&arm.types).last(),
         Some(Op::StoreTyped{value:v,..}) if *v==f.blocks[0].params[10].id));""")
@@ -486,5 +486,17 @@ def canonical_inline(s):
     s=s.replace("                |Op::LoadTyped{..}|Op::StoreTyped{..}\n","")
     return s
 modify("crates/opt/src/typed_inline.rs",canonical_inline)
+
+
+# Interchange checks signatures and operand types, not a specific machine
+# ABI. The executable validation entry points still require the target ABI.
+def interchange_variadic_admission(s):
+    return replace_exact(s,"""        let gp_varargs = self.has_gp_variadic_calls();
+        if gp_varargs {
+            self.validate_gp_variadic_target(GpVariadicAbi::SysvAmd64)?;
+        }
+        self.validate_opcode_types_inner(true, None, gp_varargs, true, true)""",
+        "        self.validate_opcode_types_inner(true, None, true, true, true)")
+modify("crates/ir/src/typed_opcode_types.rs",interchange_variadic_admission)
 
 print("RESOLVED_PATH_COUNT",len(stages))
