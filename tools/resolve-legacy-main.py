@@ -499,4 +499,19 @@ def interchange_variadic_admission(s):
         "        self.validate_opcode_types_inner(true, None, true, true, true)")
 modify("crates/ir/src/typed_opcode_types.rs",interchange_variadic_admission)
 
+
+# Remaining three failing IR targets from the completed focused run.
+def memory_diagnostic(s):
+    return replace_exact(s,
+        'fun.blocks[0].instructions[2].op = Op::StoreTyped{address:ValueId(1),value:ValueId(0),alignment:1};\n        assert!(verify(&fun).unwrap_err().contains("opcode operand"));',
+        'fun.blocks[0].instructions[2].op = Op::StoreTyped{address:ValueId(1),value:ValueId(0),alignment:1};\n        assert!(verify(&fun).unwrap_err().contains("typed memory requires a pointer"));')
+modify("crates/ir/tests/unit/lib.rs",memory_diagnostic)
+modify("crates/ir/tests/fixtures/verifier_cases/abi_external_variadic_call.ir",lambda s:replace_exact(s,
+    "# EXPECT-ERROR: native SysV GP variadics require an LP64 pointer layout",
+    "# EXPECT-VALID\n# CHECK-V1-ERROR: variadic call\n# Interchange accepts the signature; executable admission still checks the target ABI."))
+modify("crates/ir/tests/native_module_text_v3.rs",lambda s:s.replace(
+    "call.i32 70726f6265 18","call.direct.typed probe 18").replace(
+    "%18:t0 = call.i32","%18:t0 = call.direct.typed").replace(
+    "%18:t1 = call.i32","%18:t1 = call.direct.typed"))
+
 print("RESOLVED_PATH_COUNT",len(stages))
