@@ -123,36 +123,18 @@ jobs:
           test -f output-1.90.0/libproc_macro.rlib
           echo "Verified published mrustc toolchain: $revision" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Prepare registry dependency vendor tree for minicargo
+      - name: Isolate IR translation from unrelated workspace dependencies
         shell: bash
         run: |
           set -euo pipefail
-          # Resolve the IR crate's registry dependencies independently of
-          # unrelated private Git dependencies in the full workspace.
-          python3 - <<'PY'
-          import os, pathlib, tomllib
-          root = pathlib.Path("compiler")
-          lock = tomllib.loads((root / "Cargo.lock").read_text())
-          seed = pathlib.Path(os.environ["RUNNER_TEMP"]) / "cvise-vendor-seed"
-          (seed / "src").mkdir(parents=True, exist_ok=True)
-          (seed / "src/lib.rs").write_text("")
-          rows = ['[package]', 'name = "cvise-vendor-seed"', 'version = "0.0.0"', 'edition = "2021"', '[dependencies]']
-          for i, p in enumerate(lock["package"]):
-              if p.get("source", "").startswith("registry+"):
-                  rows.append(f'pkg{i} = {{ package = "{p["name"]}", version = "={p["version"]}", default-features = false }}')
-          (seed / "Cargo.toml").write_text("\n".join(rows) + "\n")
-          PY
-          set +e
-          timeout --kill-after=10s 15m cargo vendor --manifest-path "$RUNNER_TEMP/cvise-vendor-seed/Cargo.toml" "$RUNNER_TEMP/bootstrap-vendor" > "$RUNNER_TEMP/cvise-vendor.log" 2>&1
-          rc=$?
-          set -e
-          echo "Registry vendor exit: $rc"
-          echo "Registry vendor exit: $rc" >> "$GITHUB_STEP_SUMMARY"
-          if (( rc == 0 )); then
-            echo "CVISE_VENDOR=$RUNNER_TEMP/bootstrap-vendor" >> "$GITHUB_ENV"
-          else
-            echo "Registry vendor preparation failed; continuing diagnostic translation."
-          fi
+          # IR and its proc-macro have no external dependencies. Give
+          # minicargo a standalone two-member workspace and a real lockfile.
+          # Keep the production checkout unchanged for later translation.
+          mkdir -p "$RUNNER_TEMP/ir-bootstrap/crates"
+          cp -a compiler/crates/ir compiler/crates/ir-macros "$RUNNER_TEMP/ir-bootstrap/crates/"
+          printf '[workspace]\nresolver = "2"\nmembers = ["crates/ir", "crates/ir-macros"]\n' > "$RUNNER_TEMP/ir-bootstrap/Cargo.toml"
+          cargo generate-lockfile --offline --manifest-path "$RUNNER_TEMP/ir-bootstrap/Cargo.toml"
+          echo "IR_BOOTSTRAP=$RUNNER_TEMP/ir-bootstrap" >> "$GITHUB_ENV"
 
       - name: Snapshot C files before translation
         shell: bash
@@ -186,7 +168,7 @@ jobs:
           # Do not persist private generated C/rlibs in public Actions caches.
           timeout --signal=TERM --kill-after=10s 20m bin/minicargo \
             ${CVISE_VENDOR:+--vendor-dir "$CVISE_VENDOR"} -L output-1.90.0 -o output-compiler-bootstrap \
-            ../compiler/crates/ir > "$RUNNER_TEMP/mrustc-probe.log" 2>&1
+            "$IR_BOOTSTRAP/crates/ir" > "$RUNNER_TEMP/mrustc-probe.log" 2>&1
           rc=$?
           set -e
           echo "mrustc/minicargo exit code: $rc" >> "$GITHUB_STEP_SUMMARY"
