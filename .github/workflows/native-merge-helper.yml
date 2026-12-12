@@ -2,17 +2,26 @@ name: Native merge helper
 on:
   pull_request:
     branches: [main]
-    paths: ['.github/workflows/native-merge-helper.yml']
+    paths: ['.github/workflows/native-merge-helper.yml', 'tools/resolve-legacy-4192.py']
 permissions:
   contents: read
 jobs:
   merge:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 60
     env:
-      BASE_SHA: 44984a70f1a097a52643a89bcfeb0219662749df
+      BASE_SHA: 738158c0e11c5df1fe8b298155e71ac83bfa5af3
       FEATURE_SHA: 01855d9fe52ade1662870818b62627c1c9b69f3b
+      CANDIDATE: ir/legacy-removal-resolved-738158c
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
     steps:
+      - uses: actions/checkout@v4
+        with:
+          path: request
+          persist-credentials: false
+      - uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.CI_KEY }}
       - uses: actions/checkout@v4
         with:
           repository: bingordo/compiler
@@ -20,14 +29,53 @@ jobs:
           fetch-depth: 0
           ssh-key: ${{ secrets.CI_KEY }}
           path: compiler
-      - name: Prepare native merge
+      - name: Resolve reviewed native merge conflicts
         working-directory: compiler
         run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$BASE_SHA"
           git fetch origin "$FEATURE_SHA"
           git config user.name merge-helper
           git config user.email merge-helper@invalid
-          git show origin/main:tools/merge-helper.sh > "$RUNNER_TEMP/merge-helper.sh"
-          bash "$RUNNER_TEMP/merge-helper.sh" "$BASE_SHA" "$FEATURE_SHA" "$RUNNER_TEMP/merge-report"
+          report="$RUNNER_TEMP/merge-report"
+          mkdir -p "$report"
+          git merge --no-commit --no-ff "$FEATURE_SHA" >"$report/merge.log" 2>&1 || {
+            cat "$report/merge.log"
+            test "$(git rev-parse MERGE_HEAD)" = "$FEATURE_SHA"
+          }
+          git ls-files -u >"$report/unmerged.txt"
+          git diff --cc >"$report/conflicts.diff"
+          python3 ../request/tools/resolve-legacy-4192.py | tee "$report/resolutions.txt"
+          test -z "$(git ls-files -u)"
+          git diff --cached --check
+          git diff --cached --binary >"$report/resolved.patch"
+          git diff --cached --stat
+          git commit -m "Integrate legacy IR opcode removal with current integration branch"
+          test "$(git rev-parse HEAD^1)" = "$BASE_SHA"
+          test "$(git rev-parse HEAD^2)" = "$FEATURE_SHA"
+          git rev-parse HEAD | tee "$report/candidate.txt"
+          git log -1 --format='%H %P'
+          # New candidate only; never update main or replace an existing ref.
+          git push --force-with-lease="refs/heads/$CANDIDATE:" origin "HEAD:refs/heads/$CANDIDATE"
+      - name: Audit retired IR opcodes
+        working-directory: compiler
+        run: |
+          git grep -nE 'Op::(LoadI32|LoadI64|LoadPtr64|LoadPointer|StoreI32|StoreI64|StorePtr64|StorePointer|CallI32|CallI64|CallPtr64|CallPointer|CallVoid)\b' -- '*.rs' >"$RUNNER_TEMP/merge-report/retired-ops.txt" || test "$?" = 1
+          cat "$RUNNER_TEMP/merge-report/retired-ops.txt"
+      - name: Configure dependencies
+        working-directory: compiler
+        run: |
+          bash tools/configure_github_ssh_host.sh
+          rustc --version
+          cargo --version
+      - name: Compilation gate
+        working-directory: compiler
+        run: cargo check --workspace --all-targets
+      - name: Focused IR and optimizer regressions
+        working-directory: compiler
+        run: |
+          cargo test -p compiler-ir
+          cargo test -p compiler-opt --test typed_cfg_validation --test ir_fixture_directives --test typed_native_parity --test typeid_native_memory_call --test typed_core_inline_integration
       - uses: actions/upload-artifact@v4
         if: always()
         with:
