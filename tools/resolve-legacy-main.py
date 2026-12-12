@@ -228,7 +228,7 @@ for path in [
 # Correct the public test admission path and preserve private shared indexes.
 modify("crates/ir/tests/native_fp_opcode_roundtrip.rs",lambda s:s.replace(
     "m.validate_interchange_memory_provenance().unwrap();",
-    "compiler_ir::native_text_v3::write_native_module_text_v3(&m).unwrap();"))
+    "write_native_module_text_v3(m).unwrap();"))
 modify("crates/backend/src/native_integer.rs",lambda s:s.replace(
     "| Op::LoadTyped{..} | Op::StoreTyped{..}))\n}", 
     "| Op::LoadTyped{..} | Op::StoreTyped{..})\n}"))
@@ -307,5 +307,85 @@ for path in ["crates/opt/tests/m6_typeid_memoryssa.rs",
         s=s.replace("Op::StoreI32(..)","Op::StoreTyped{..}")
         return migrate_explicit_test(s)
     modify(path,migrate_patterns)
+
+
+# Mini-C fixture selectors must recover the same width from SSA, rather
+# than accidentally converting pointer spills into integer asm operands.
+def migrate_asm_read(s):
+    s=replace_exact(s,"Op::LoadI32(ptr) if bits==32 =>Some(*ptr),\n                Op::LoadI64(ptr) if bits==64 =>Some(*ptr),",
+        """Op::LoadTyped{address,..} if matches!(inst.ty,
+                    compiler_ir::typed_ssa::ResultType::Value(t)
+                    if module.types.get(t)==Some(compiler_ir::types::TypeKind::Integer(u16::from(bits))))=>Some(*address),""")
+    s=s.replace("if let Op::LoadI32(ptr)=i.op {",
+        """if let Op::LoadTyped{address:ptr,..}=i.op {
+            if !matches!(i.ty,compiler_ir::typed_ssa::ResultType::Value(t)
+                if source.types.get(t)==Some(compiler_ir::types::TypeKind::Integer(32))) {continue;}""")
+    return s
+modify("tools/mini-c-driver/tests/asm3_p02b2_effectful_typeid.rs",migrate_asm_read)
+
+def migrate_asm_store(s):
+    helper="""fn value_types(f:&compiler_ir::typed_ssa::TypedFunction)
+    ->std::collections::HashMap<compiler_ir::ValueId,compiler_ir::types::TypeId> {
+    f.blocks.iter().flat_map(|b|b.params.iter().map(|p|(p.id,p.ty))
+        .chain(b.instructions.iter().filter_map(|i|match i.ty {
+            compiler_ir::typed_ssa::ResultType::Value(t)=>Some((i.id,t)),_=>None,
+        }))).collect()
+}
+fn store_width(op:&Op,values:&std::collections::HashMap<compiler_ir::ValueId,compiler_ir::types::TypeId>,
+    types:&compiler_ir::types::TypeTable,bits:u8)->bool {
+    matches!(op,Op::StoreTyped{value,..} if values.get(value).and_then(|t|types.get(*t))
+        ==Some(compiler_ir::types::TypeKind::Integer(u16::from(bits))))
+}
+"""
+    s=replace_exact(s,"fn check(mut cmd:Command,context:&str) {",helper+"\nfn check(mut cmd:Command,context:&str) {")
+    s=replace_exact(s,"let bits=if func.name.contains(\"_32_\"){32}else{64};",
+        "let bits=if func.name.contains(\"_32_\"){32}else{64};\n        let values=value_types(func);")
+    s=s.replace("matches!((&i.op,bits),\n                (Op::StoreI32(..),32)|(Op::StoreI64(..),64))",
+        "store_width(&i.op,&values,&module.types,bits)")
+    s=s.replace("Op::StoreI32(a,v)|Op::StoreI64(a,v)=>(a,v),","Op::StoreTyped{address,value,..}=>(address,value),")
+    s=replace_exact(s,"let mut transformed=baseline.clone();",
+        "let mut transformed=baseline.clone();\n    let values=value_types(&baseline.functions[0]);")
+    s=s.replace("matches!(i.op,Op::StoreI32(..))","store_width(&i.op,&values,&baseline.types,32)")
+    s=s.replace("Op::StoreI32(a,v)=>(a,v),","Op::StoreTyped{address,value,..}=>(address,value),")
+    s=s.replace("Op::StoreI32(compiler_ir::ValueId(0),compiler_ir::ValueId(1))",
+        "Op::StoreTyped{address:compiler_ir::ValueId(0),value:compiler_ir::ValueId(1),alignment:1}")
+    return s
+for path in ["asm3_p02c2b_effectful_typeid_write.rs","asm3_p02d2_effectful_typeid_rmw.rs"]:
+    modify("tools/mini-c-driver/tests/"+path,migrate_asm_store)
+modify("tools/mini-c-driver/tests/mem2reg_load_alias_receipts.rs",lambda s:s.replace(
+    "matches!(i.op,Op::LoadI32(_))",
+    "matches!(i.op,Op::LoadTyped{..}) && matches!(i.ty,compiler_ir::typed_ssa::ResultType::Value(t) if module.types.get(t)==Some(compiler_ir::types::TypeKind::Integer(32)))"))
+modify("tools/mini-c-driver/tests/source_declaration_origins.rs",lambda s:s.replace(
+    "Op::StoreI32(..)","Op::StoreTyped{..}"))
+def migrate_minic_patterns(s):
+    s=re.sub(r'Op::CallPtr64\{symbol,\.\.\}\s*\|\s*Op::CallPointer\{symbol,\.\.\}',"Op::CallDirectTyped{symbol,..}",s)
+    s=re.sub(r'Op::Call(?:I32|I64|Ptr64|Pointer|Void)\b','Op::CallDirectTyped',s)
+    s=re.sub(r'Op::Load(?:I32|I64|Ptr64|Pointer)\((?:_|\.\.)\)',"Op::LoadTyped{..}",s)
+    s=re.sub(r'Op::Store(?:I32|I64|Ptr64|Pointer)\((?:_|\.\.)\)',"Op::StoreTyped{..}",s)
+    s=s.replace("Op::StoreI64(_,v)","Op::StoreTyped{value:v,..}")
+    s=s.replace("Op::LoadI64(v)","Op::LoadTyped{address:v,..}")
+    return s
+def migrate_minic_unit(s):
+    # Preserve the invalid-void-call fixture's actual mutation: only the
+    # result TypeId is now wrong, rather than the opcode and TypeId.
+    s=s.replace("if let Op::CallVoid { symbol, args } = &inst.op {\n                inst.op=Op::CallI32 {symbol:symbol.clone(),args:args.clone()};",
+        "if matches!(inst.op,Op::CallDirectTyped{..}) && inst.ty==ir::typed_ssa::ResultType::Effect {")
+    s=s.replace("Op::StorePtr64(addr, _) => {","Op::StoreTyped{address:addr,value,..} if pointer_values.contains(&value) => {")
+    # Obtain the original module to retain the exact type table.
+    start=s.index("fn pointer_local_and_parameter_slots_are_eight_byte_aligned()")
+    end=s.index("\n    #[test]",start)
+    part=s[start:end].replace("let raw = verified_native_source_functions(&src).unwrap();",
+        "let module=lower_source_native_typeid(&src).unwrap();\n        module.validate_module_abi().unwrap();\n        let raw=&module.functions;")
+    part=part.replace("let mut pointer_stores = 0;",
+        """let pointer_values:std::collections::HashSet<_>=f.blocks.iter().flat_map(|b|
+            b.params.iter().map(|p|(p.id,p.ty)).chain(b.instructions.iter().filter_map(|i|
+                match i.ty {ir::typed_ssa::ResultType::Value(t)=>Some((i.id,t)),_=>None})))
+            .filter_map(|(id,t)|(module.types.get(t)==Some(ir::types::TypeKind::Pointer{address_space:0})).then_some(id)).collect();
+        let mut pointer_stores = 0;""")
+    s=s[:start]+part+s[end:]
+    return migrate_minic_patterns(s)
+modify("tools/mini-c-driver/tests/unit/lib.rs",migrate_minic_unit)
+for path in ["unit/aggregate_call.rs","unit/aggregate_entry.rs","unit/native_bulk_memcpy_capability.rs"]:
+    modify("tools/mini-c-driver/tests/"+path,migrate_minic_patterns)
 
 print("RESOLVED_PATH_COUNT",len(stages))
