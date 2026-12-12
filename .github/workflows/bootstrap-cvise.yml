@@ -123,6 +123,25 @@ jobs:
           test -f output-1.90.0/libproc_macro.rlib
           echo "Verified published mrustc toolchain: $revision" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Prepare registry dependency vendor tree for minicargo
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Use the current lockfile's registry packages, not historical patched sources.
+          # cargo vendor may require access to the pinned Git dependencies.
+          # Capture private diagnostics locally; report only stage and exit status.
+          set +e
+          timeout --kill-after=10s 15m cargo vendor --locked --manifest-path compiler/Cargo.toml "$RUNNER_TEMP/bootstrap-vendor" > "$RUNNER_TEMP/cvise-vendor.log" 2>&1
+          rc=$?
+          set -e
+          echo "Dependency vendor exit: $rc" >> "$GITHUB_STEP_SUMMARY"
+          if (( rc != 0 )); then
+            echo "Vendor preparation failed; continuing diagnostic translation without vendor tree."
+          fi
+          if (( rc == 0 )); then
+            echo "CVISE_VENDOR=$RUNNER_TEMP/bootstrap-vendor" >> "$GITHUB_ENV"
+          fi
+
       - name: Snapshot C files before translation
         shell: bash
         run: |
@@ -141,6 +160,7 @@ jobs:
           PARLEVEL: '2'
           CC: gcc
         run: |
+          exec 3>&1
           exec > "$RUNNER_TEMP/cvise-inherited-${GITHUB_STEP_SUMMARY##*/}.log" 2>&1
           public_summary="$GITHUB_STEP_SUMMARY"
           export GITHUB_STEP_SUMMARY="$RUNNER_TEMP/cvise-inherited-summary.txt"
@@ -153,7 +173,7 @@ jobs:
           # minicargo can now reuse compiler-ir and other completed dependencies.
           # Do not persist private generated C/rlibs in public Actions caches.
           timeout --signal=TERM --kill-after=10s 20m bin/minicargo \
-            -L output-1.90.0 -o output-compiler-bootstrap \
+            ${CVISE_VENDOR:+--vendor-dir "$CVISE_VENDOR"} -L output-1.90.0 -o output-compiler-bootstrap \
             ../compiler/crates/ir > "$RUNNER_TEMP/mrustc-probe.log" 2>&1
           rc=$?
           set -e
@@ -205,6 +225,7 @@ jobs:
               for label, pattern in patterns.items():
                   print(f"- {label}: {len(re.findall(pattern, log, re.I))}", file=out)
           PY
+          cat "$public_summary" >&3
           echo "probe_exit=$rc" >> "$GITHUB_OUTPUT"
           # A nonzero exit is a real failed acceptance gate, not a green probe.
           exit "$rc"
@@ -258,7 +279,7 @@ jobs:
           find . -type f -name '*.c' -printf '%P\n' | LC_ALL=C sort > "$RUNNER_TEMP/mrustc-opt-c-before.txt"
           set +e
           timeout --signal=TERM --kill-after=10s 30m bin/minicargo \
-            -L output-1.90.0 -o output-compiler-bootstrap \
+            ${CVISE_VENDOR:+--vendor-dir "$CVISE_VENDOR"} -L output-1.90.0 -o output-compiler-bootstrap \
             ../compiler/crates/opt > "$RUNNER_TEMP/mrustc-opt-probe.log" 2>&1
           rc=$?
           set -e
@@ -350,7 +371,7 @@ jobs:
             cd mrustc
             # Reuse the already compiled compiler-ir and compiler-opt crates.
             timeout --signal=TERM --kill-after=10s 20m bin/minicargo \
-              -L output-1.90.0 -o output-compiler-bootstrap \
+              ${CVISE_VENDOR:+--vendor-dir "$CVISE_VENDOR"} -L output-1.90.0 -o output-compiler-bootstrap \
               "$fixture" > "$RUNNER_TEMP/bootstrap-opt-mrustc.log" 2>&1 || {
                 echo "::group::Full compiler-opt executable translation log"
                 cat "$RUNNER_TEMP/bootstrap-opt-mrustc.log"
@@ -405,7 +426,7 @@ jobs:
           find . -type f -name '*.c' -printf '%P\n' | LC_ALL=C sort > "$RUNNER_TEMP/mrustc-backend-before.txt"
           set +e
           timeout --signal=TERM --kill-after=10s 30m bin/minicargo \
-            -L output-1.90.0 -o output-compiler-bootstrap \
+            ${CVISE_VENDOR:+--vendor-dir "$CVISE_VENDOR"} -L output-1.90.0 -o output-compiler-bootstrap \
             ../compiler/crates/backend > "$RUNNER_TEMP/mrustc-backend-probe.log" 2>&1
           rc=$?
           set -e
@@ -470,7 +491,7 @@ jobs:
           find . -type f -name '*.c' -printf '%P\n' | LC_ALL=C sort > "$RUNNER_TEMP/mrustc-x86-before.txt"
           set +e
           timeout --signal=TERM --kill-after=10s 30m bin/minicargo \
-            -L output-1.90.0 -o output-compiler-bootstrap \
+            ${CVISE_VENDOR:+--vendor-dir "$CVISE_VENDOR"} -L output-1.90.0 -o output-compiler-bootstrap \
             ../compiler/crates/backend-x86 > "$RUNNER_TEMP/mrustc-x86-probe.log" 2>&1
           rc=$?
           set -e
@@ -519,7 +540,7 @@ jobs:
           (
             cd mrustc
             timeout --signal=TERM --kill-after=10s 25m bin/minicargo \
-              -L output-1.90.0 -o output-compiler-bootstrap \
+              ${CVISE_VENDOR:+--vendor-dir "$CVISE_VENDOR"} -L output-1.90.0 -o output-compiler-bootstrap \
               "$fixture" > "$RUNNER_TEMP/bootstrap-mrustc.log" 2>&1
           )
           # minicargo normalizes package/bin hyphens to underscores. Use the
@@ -557,7 +578,7 @@ jobs:
           (
             cd mrustc
             timeout --signal=TERM --kill-after=10s 25m bin/minicargo \
-              -L output-1.90.0 -o output-compiler-bootstrap \
+              ${CVISE_VENDOR:+--vendor-dir "$CVISE_VENDOR"} -L output-1.90.0 -o output-compiler-bootstrap \
               "$fixture" > "$RUNNER_TEMP/bootstrap-x86-mrustc.log" 2>&1 || {
                 echo "::group::Full mrustc x86-object executable translation error"
                 cat "$RUNNER_TEMP/bootstrap-x86-mrustc.log"
@@ -604,7 +625,7 @@ jobs:
           # library translated to C; this does not execute AArch64 code.
           find . -type f -name '*.c' -printf '%P\n' | LC_ALL=C sort > "$RUNNER_TEMP/mrustc-aarch64-before.txt"
           timeout --signal=TERM --kill-after=10s 30m bin/minicargo \
-            -L output-1.90.0 -o output-compiler-bootstrap \
+            ${CVISE_VENDOR:+--vendor-dir "$CVISE_VENDOR"} -L output-1.90.0 -o output-compiler-bootstrap \
             ../compiler/crates/backend-aarch64 > "$RUNNER_TEMP/mrustc-aarch64-probe.log" 2>&1
           find . -type f -name '*.c' -printf '%P\n' | LC_ALL=C sort > "$RUNNER_TEMP/mrustc-aarch64-after.txt"
           comm -13 "$RUNNER_TEMP/mrustc-aarch64-before.txt" "$RUNNER_TEMP/mrustc-aarch64-after.txt" > "$RUNNER_TEMP/mrustc-aarch64-new.txt"
