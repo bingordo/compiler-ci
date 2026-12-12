@@ -1,0 +1,85 @@
+name: Native legacy IR main candidate
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/native-merge-helper.yml','tools/resolve-legacy-main.py']
+permissions:
+  contents: read
+jobs:
+  merge:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      BASE_SHA: 976d1ad4104260029d09703d60476528bc6441a6
+      FEATURE_SHA: bb5a4a42ddb16735ef553f43255ac844258fa896
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: request
+          persist-credentials: false
+      - uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.CI_KEY }}
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: ${{ env.BASE_SHA }}
+          fetch-depth: 0
+          ssh-key: ${{ secrets.CI_KEY }}
+          path: compiler
+      - name: Construct reviewed native merge
+        working-directory: compiler
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/merge-report"
+          mkdir -p "$report"
+          git fetch origin "$FEATURE_SHA"
+          test "$(git rev-parse HEAD)" = "$BASE_SHA"
+          git config user.name merge-helper
+          git config user.email merge-helper@invalid
+          git merge --no-commit --no-ff "$FEATURE_SHA" >"$report/merge.log" 2>&1 || {
+            cat "$report/merge.log"
+            test "$(git rev-parse MERGE_HEAD)" = "$FEATURE_SHA"
+          }
+          git ls-files -u >"$report/unmerged.txt"
+          git diff --cc >"$report/conflicts.diff"
+          python3 ../request/tools/resolve-legacy-main.py | tee "$report/resolutions.txt"
+          test -z "$(git ls-files -u)"
+          git diff --cached --check
+          git diff --cached --binary >"$report/resolved.patch"
+          git write-tree | tee "$report/tree.txt"
+          git commit -m "Integrate canonical legacy IR retirement with current main snapshot"
+          git log -1 --format='%H %P %T' | tee "$report/candidate.txt"
+          git diff HEAD^1 HEAD --stat
+          git diff-tree --no-commit-id -r --raw HEAD^1 HEAD >"$report/changed-blobs.txt"
+          git ls-tree -r HEAD >"$report/candidate-blobs.txt"
+      - name: Audit retired operation references
+        working-directory: compiler
+        run: |
+          git grep -nE 'Op::(LoadI32|LoadI64|LoadPtr64|LoadPointer|StoreI32|StoreI64|StorePtr64|StorePointer|CallI32|CallI64|CallPtr64|CallPointer|CallVoid)\b' -- '*.rs' >"$RUNNER_TEMP/merge-report/retired-ops.txt" || test "$?" = 1
+          cat "$RUNNER_TEMP/merge-report/retired-ops.txt"
+      - name: Configure dependencies
+        working-directory: compiler
+        run: bash tools/configure_github_ssh_host.sh
+      - name: Compilation gate
+        id: compile
+        working-directory: compiler
+        run: |
+          set -o pipefail
+          cargo check --workspace --all-targets --keep-going 2>&1 | tee "$RUNNER_TEMP/merge-report/compile.log"
+      - name: Focused regression
+        working-directory: compiler
+        run: |
+          cargo test -p compiler-ir --no-fail-fast
+      - name: Focused optimizer regression
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
+        working-directory: compiler
+        run: cargo test -p compiler-opt --no-fail-fast --test typed_cfg_validation --test ir_fixture_directives --test typed_native_parity --test typeid_native_memory_call --test typed_core_inline_integration
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-merge-report
+          path: ${{ runner.temp }}/merge-report
+          if-no-files-found: error
+          retention-days: 7
