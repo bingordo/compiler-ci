@@ -93,96 +93,35 @@ jobs:
           ref: ${{ steps.frontend-pins.outputs.mini_c_frontend_sha }}
           path: mini-c-compat
           persist-credentials: false
-      - name: Checkout pinned mrustc
+      - name: Checkout patched mrustc at published revision
         uses: actions/checkout@v4
         with:
-          repository: thepowersgang/mrustc
-          ref: master
+          repository: bingordo/mrustc
+          ref: e026f2a7f3d19b5fd9889a10faa117a6d2a17faf
           path: mrustc
           persist-credentials: false
 
-      - name: Identify mrustc cache revision
-        id: mrustc-revision
-        shell: bash
-        run: echo "sha=$(git -C mrustc rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-
-      - name: Restore prebuilt mrustc and Rust 1.90 libraries
-        id: mrustc-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            mrustc/bin
-            mrustc/output-1.90.0
-          key: mrustc-bootstrap-v1-${{ runner.os }}-ubuntu2404-rust190-${{ steps.mrustc-revision.outputs.sha }}
-
-      - name: Install mrustc build dependencies when the toolchain needs building
-        shell: bash
-        run: |
-          exec > "$RUNNER_TEMP/cvise-inherited-${GITHUB_STEP_SUMMARY##*/}.log" 2>&1
-          export GITHUB_STEP_SUMMARY="$RUNNER_TEMP/cvise-inherited-summary.txt"
-          set -euo pipefail
-          if [[ "${{ steps.mrustc-cache.outputs.cache-hit }}" == "true" ]] &&
-             [[ -x mrustc/bin/mrustc ]] &&
-             [[ -x mrustc/bin/minicargo ]] &&
-             [[ -f mrustc/output-1.90.0/libcore.rlib ]]; then
-            echo "Cached mrustc is complete; skipping apt install." >> "$GITHUB_STEP_SUMMARY"
-          else
-            sudo apt-get update -qq
-            sudo apt-get install -y --no-install-recommends build-essential zlib1g-dev pkg-config cmake curl python3 libssl-dev
-          fi
-          # GCC and Cargo are required even when mrustc itself came from cache.
-          command -v gcc
-          command -v cargo
-          command -v python3
-
-      - name: Record reproducibility inputs and target crates
-        shell: bash
-        run: |
-          exec > "$RUNNER_TEMP/cvise-inherited-${GITHUB_STEP_SUMMARY##*/}.log" 2>&1
-          export GITHUB_STEP_SUMMARY="$RUNNER_TEMP/cvise-inherited-summary.txt"
-          set -euo pipefail
-          echo "Compiler SHA: $(git -C compiler rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
-          echo "mrustc SHA: $(git -C mrustc rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
-          echo "Host: $(uname -m) / $(lsb_release -rs)" >> "$GITHUB_STEP_SUMMARY"
-          echo "Rust crate editions:" >> "$GITHUB_STEP_SUMMARY"
-          grep -Rh '^edition[[:space:]]*=' compiler/crates/*/Cargo.toml | sort | uniq -c >> "$GITHUB_STEP_SUMMARY"
-          echo "First target: compiler-ir (no frontend dependency); then compiler-opt, backend, driver." >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Build mrustc and matching Rust 1.90 libraries
+      - name: Download and validate published mrustc toolchain
         id: toolchain
         shell: bash
         working-directory: mrustc
-        env:
-          RUSTC_VERSION: '1.90.0'
-          MRUSTC_TARGET_VER: '1.90'
-          OUTDIR_SUF: '-1.90.0'
-          PARLEVEL: '2'
         run: |
-          exec > "$RUNNER_TEMP/cvise-inherited-${GITHUB_STEP_SUMMARY##*/}.log" 2>&1
-          export GITHUB_STEP_SUMMARY="$RUNNER_TEMP/cvise-inherited-summary.txt"
           set -euo pipefail
-          if [[ "${{ steps.mrustc-cache.outputs.cache-hit }}" == "true" ]] && \
-             [[ -x bin/mrustc ]] && [[ -x bin/minicargo ]] && \
-             [[ -f output-1.90.0/libcore.rlib ]]; then
-            echo "Using cached mrustc toolchain and Rust libraries" >> "$GITHUB_STEP_SUMMARY"
-          else
-            # Missing/incomplete caches rebuild in this runner.
-            timeout --signal=TERM --kill-after=10s 20m make -j2
-            timeout --signal=TERM --kill-after=10s 10m make RUSTCSRC
-            timeout --signal=TERM --kill-after=10s 55m make -f minicargo.mk LIBS
-          fi
+          revision=$(git rev-parse HEAD)
+          asset=mrustc-linux-x64-rust190.tar.gz
+          url="https://github.com/bingordo/mrustc/releases/download/bootstrap-$revision"
+          download=$(mktemp -d)
+          trap 'rm -rf "$download"' EXIT
+          curl --fail --location --silent --show-error --retry 3 "$url/$asset" -o "$download/$asset"
+          curl --fail --location --silent --show-error --retry 3 "$url/$asset.sha256" -o "$download/$asset.sha256"
+          (cd "$download" && sha256sum --check "$asset.sha256")
+          tar -xzf "$download/$asset"
+          test "$(cat bootstrap-revision)" = "$revision"
           test -x bin/mrustc
           test -x bin/minicargo
           test -f output-1.90.0/libcore.rlib
-
-      - name: Cache validated mrustc toolchain
-        if: success() && steps.mrustc-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            mrustc/bin
-            mrustc/output-1.90.0
-          key: mrustc-bootstrap-v1-${{ runner.os }}-ubuntu2404-rust190-${{ steps.mrustc-revision.outputs.sha }}
+          test -f output-1.90.0/libproc_macro.rlib
+          echo "Verified published mrustc toolchain: $revision" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Snapshot C files before translation
         shell: bash
