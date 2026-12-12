@@ -451,4 +451,40 @@ fn integer_result(i:&compiler_ir::typed_ssa::TypedInstruction,
     return s
 modify("tools/mini-c-driver/tests/unit/aggregate_call.rs",aggregate_call_widths)
 
+
+# Ordinary canonical scalar memory is the replacement for legacy scalar
+# memory, not a vector-only extension. Preserve all previous mode limits.
+def scalar_memory_admission(s):
+    s=replace_exact(s,
+        '                        if !allow_vectors { return Err(format!("{name}: typed memory requires explicit generic verifier")); }\n',"")
+    return replace_exact(s,
+        "                        crate::native_memory_access::MemoryAccess::new(&self.types, &self.layout, ty, *alignment)",
+        """                        match self.types.get(ty) {
+                            Some(TypeKind::Integer(32|64) | TypeKind::Pointer{address_space:0}
+                                | TypeKind::FunctionPointer{address_space:0,..}) => (),
+                            Some(TypeKind::Integer(8|16|128)) if generic_ints => (),
+                            Some(TypeKind::Float(_)) if allow_fp => (),
+                            Some(TypeKind::Vector{..}) if allow_vectors => (),
+                            _ => return Err(format!("{name}: unsupported typed memory TypeId")),
+                        }
+                        crate::native_memory_access::MemoryAccess::new(&self.types, &self.layout, ty, *alignment)""")
+modify("crates/ir/src/typed_opcode_types.rs",scalar_memory_admission)
+
+# Restore direct-call discovery for canonical calls in normal inlining
+# mode, not only the optional mixed/extended modes. The exact signature
+# and callee body checks continue to decide eligibility.
+def canonical_inline(s):
+    s=replace_exact(s,"""if call.result==R::Legacy(Type::I32)
+        || (mixed_scalars && matches!(call.result,R::Legacy(Type::I64)|R::Float|R::Canonical)) {""",
+        """if call.result==R::Legacy(Type::I32) || call.result==R::Canonical
+        || (mixed_scalars && matches!(call.result,R::Legacy(Type::I64)|R::Float)) {""")
+    s=replace_exact(s,"""if matches!(call.result,R::Legacy(Type::I32|Type::I64|Type::Ptr64|Type::Effect))
+        || (extended && matches!(call.result,R::Float|R::Canonical)) {""",
+        """if matches!(call.result,R::Legacy(Type::I32|Type::I64|Type::Ptr64|Type::Effect))
+        || call.result==R::Canonical
+        || (extended && matches!(call.result,R::Float)) {""")
+    s=s.replace("                |Op::LoadTyped{..}|Op::StoreTyped{..}\n","")
+    return s
+modify("crates/opt/src/typed_inline.rs",canonical_inline)
+
 print("RESOLVED_PATH_COUNT",len(stages))
