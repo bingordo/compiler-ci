@@ -165,7 +165,7 @@ modify("crates/ir/src/typed_memory_provenance.rs",lambda s: replace_exact(s,
 modify("crates/ir/tests/unit/native_opcode_text.rs",lambda s:s.replace("Op::CallI32","Op::CallDirectTyped"))
 modify("crates/backend/src/native_integer.rs",lambda s:remove_retired_alternatives(
     s.replace("| Op::PtrOffset {..} | Op::LoadI32(_) | Op::LoadI64(_)\n        | Op::LoadPointer(_) | Op::StoreI32(..) | Op::StoreI64(..)\n        | Op::StorePointer(..))",
-        "| Op::PtrOffset {..} | Op::LoadTyped{..} | Op::StoreTyped{..}))")))
+        "| Op::PtrOffset {..} | Op::LoadTyped{..} | Op::StoreTyped{..})")))
 modify("crates/backend-wasm/src/scalar.rs",lambda s:replace_exact(s,
     "| Op::LoadI32(..) | Op::LoadI64(..) | Op::LoadPtr64(..) | Op::LoadPointer(..)\n            | Op::StoreI32(..) | Op::StoreI64(..) | Op::StorePtr64(..) | Op::StorePointer(..)",
     "| Op::LoadTyped{..} | Op::StoreTyped{..}"))
@@ -192,7 +192,7 @@ def reconcile_memoryssa_loads(s):
     s=s.replace("Op::StoreI32(address, _) =>","Op::StoreTyped{address,value,..} if i32_ty.is_some() && value_types.get(&value).copied()==i32_ty =>")
     s=s.replace("key(&inst.op)","key(inst)").replace("kind == LoadKind::I32","i32_ty.is_some_and(|ty|kind==LoadKind::Typed(ty.0))")
     s=s.replace("module.functions.iter().map(plan_redundant_loads)",
-        "module.functions.iter().map(|f|plan_redundant_loads(f,module.types.legacy(compiler_ir::Type::I32).ok()))")
+        "module.functions.iter().map(|f|plan_redundant_loads(f,(0..module.types.len()).map(|i|compiler_ir::types::TypeId(i as u32)).find(|&ty|module.types.get(ty)==Some(compiler_ir::types::TypeKind::Integer(32)))))")
     return s
 modify("crates/opt/src/typed_memory_ssa_loads.rs",reconcile_memoryssa_loads)
 
@@ -223,5 +223,89 @@ for path in [
     "crates/opt/tests/review_aarch64_two_wide_call_frame.rs",
 ]:
     modify(path,migrate_explicit_test)
+
+
+# Correct the public test admission path and preserve private shared indexes.
+modify("crates/ir/tests/native_fp_opcode_roundtrip.rs",lambda s:s.replace(
+    "m.validate_interchange_memory_provenance().unwrap();",
+    "compiler_ir::native_text_v3::write_native_module_text_v3(&m).unwrap();"))
+modify("crates/backend/src/native_integer.rs",lambda s:s.replace(
+    "| Op::LoadTyped{..} | Op::StoreTyped{..}))\n}", 
+    "| Op::LoadTyped{..} | Op::StoreTyped{..})\n}"))
+
+def reconcile_edg(s):
+    # Use a single explicit result helper for all scalar loads/calls.
+    s=replace_exact(s,"    /// Canonical product operations have explicit native result TypeIds.",
+        """    fn alloc_scalar(&mut self,op:Op,kind:Type)->Result<ValueId,String> {
+        let ty=match kind {
+            Type::Effect=>ResultType::Effect,
+            value=>ResultType::Value(self.types.legacy(value)?),
+        };
+        self.alloc_result(op,ty)
+    }
+    /// Canonical product operations have explicit native result TypeIds.""")
+    s=s.replace("self.alloc(Op::CallVoid {symbol:name,args})","self.alloc_scalar(Op::CallDirectTyped {symbol:name,args},Type::Effect)")
+    s=s.replace("self.alloc(Op::CallI32 {\n                    symbol:reg.3,args:vec![destructor,object,dso],\n                })","self.alloc_scalar(Op::CallDirectTyped {\n                    symbol:reg.3,args:vec![destructor,object,dso],\n                },Type::I32)")
+    s=s.replace("self.alloc(Op::LoadPtr64(address))","self.alloc_scalar(Op::LoadTyped{address,alignment:1},Type::Ptr64)")
+    s=replace_exact(s,"""let op=match result {
+            Some(CCallResult::PairGpAggregate(_))=>unreachable!("pair handled above"),
+            Some(CCallResult::Integer(ty)) if ty.ty==Type::I32=>
+                Op::CallI32 {symbol:name,args},
+            Some(CCallResult::Integer(_)|CCallResult::SingleGpAggregate(_))=>Op::CallI64 {symbol:name,args},
+            Some(CCallResult::BorrowedClassAddress{..}|CCallResult::MemoryAggregate(_))=>
+                Op::CallPtr64 {symbol:name,args},
+            None=>Op::CallVoid {symbol:name,args},
+        };
+        let raw=self.alloc(op)?;""","""let kind=match result {
+            Some(CCallResult::PairGpAggregate(_))=>unreachable!("pair handled above"),
+            Some(CCallResult::Integer(ty)) if ty.ty==Type::I32=>Type::I32,
+            Some(CCallResult::Integer(_)|CCallResult::SingleGpAggregate(_))=>Type::I64,
+            Some(CCallResult::BorrowedClassAddress{..}|CCallResult::MemoryAggregate(_))=>Type::Ptr64,
+            None=>Type::Effect,
+        };
+        let raw=self.alloc_scalar(Op::CallDirectTyped{symbol:name,args},kind)?;""")
+    s=replace_exact(s,"""let value=self.alloc(match width {
+                8=>Op::LoadI64(address),
+                4=>Op::LoadI32(address),
+                1|2=>Op::LoadNarrow {address,bits:width*8,signed:false},
+                _=>unreachable!("validated aggregate chunk width"),
+            })?;""","""let value=match width {
+                8=>self.alloc_scalar(Op::LoadTyped{address,alignment:1},Type::I64)?,
+                4=>self.alloc_scalar(Op::LoadTyped{address,alignment:1},Type::I32)?,
+                1|2=>self.alloc(Op::LoadNarrow {address,bits:width*8,signed:false})?,
+                _=>unreachable!("validated aggregate chunk width"),
+            };""")
+    # The four remaining width-selected loads all produce scalar I32/I64
+    # carriers, including narrow memory loads extended to I32.
+    def load_match(m):
+        body=m.group(2)
+        body=body.replace("Op::LoadI32(address)","Op::LoadTyped{address,alignment:1}")
+        body=body.replace("Op::LoadI64(address)","Op::LoadTyped{address,alignment:1}")
+        body=re.sub(r'32=>Op::LoadTyped\{address,alignment:1\},\s*64=>Op::LoadTyped\{address,alignment:1\},','32|64=>Op::LoadTyped{address,alignment:1},',body)
+        return "let load=match "+m.group(1)+".bits {"+body+"};"
+    s=re.sub(r'let load=match (native|target)\.bits \{([\s\S]*?Op::LoadI64\(address\),[\s\S]*?)\};',load_match,s)
+    s=s.replace("self.alloc(load)?,native","self.alloc_scalar(load,if native.bits==64 {Type::I64}else{Type::I32})?,native")
+    s=s.replace("let old=self.alloc(load)?;","let old=self.alloc_scalar(load,if target.bits==64 {Type::I64}else{Type::I32})?;")
+    s=re.sub(r'Op::Store(?:I32|I64|Ptr64)\((\w+),(\w+)\)',r'Op::StoreTyped{address:\1,value:\2,alignment:1}',s)
+    s=re.sub(r'32=>Op::StoreTyped\{([^}]+)\},\s*64=>Op::StoreTyped\{\1\},',r'32|64=>Op::StoreTyped{\1},',s)
+    s=s.replace("Op::CallDirectTyped{symbol,..} | Op::CallI32{symbol,..} | Op::CallI64{symbol,..} |\n                Op::CallPtr64{symbol,..} | Op::CallVoid{symbol,..}=>symbol,","Op::CallDirectTyped{symbol,..}=>symbol,")
+    return s
+modify("tools/edg-driver/src/lowering.rs",reconcile_edg)
+modify("crates/opt/tests/support/alive_lite_typeid_wide.rs",lambda s:re.sub(
+    r'\s*\|\s*Op::Call(?:I32|I64|Void) \{ symbol, args \}',"",s))
+for path in ["crates/opt/tests/m6_typeid_memoryssa.rs",
+             "crates/opt/tests/typeid_fuzz_dse_cse_targeted.rs",
+             "crates/opt/tests/typeid_fuzz_loop_cse_dse_orders.rs"]:
+    def migrate_patterns(s):
+        s=s.replace("Op::StoreI32(address,_)","Op::StoreTyped{address,..}")
+        s=s.replace("Op::StoreI32(addr, _)","Op::StoreTyped{address:addr,..}")
+        s=s.replace("Op::StoreI32(ptr, _)","Op::StoreTyped{address:ptr,..}")
+        s=s.replace("Op::LoadI32(p) if","Op::LoadTyped{address:p,..} if")
+        s=s.replace("Op::LoadI32(ptr) if","Op::LoadTyped{address:ptr,..} if")
+        s=s.replace("Op::StoreI32(addr, args[arm - 1])","Op::StoreTyped{address:addr,value:args[arm - 1],alignment:1}")
+        s=re.sub(r'Op::LoadI32\((?:_|\.\.)\)',"Op::LoadTyped{..}",s)
+        s=s.replace("Op::StoreI32(..)","Op::StoreTyped{..}")
+        return migrate_explicit_test(s)
+    modify(path,migrate_patterns)
 
 print("RESOLVED_PATH_COUNT",len(stages))
