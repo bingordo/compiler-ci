@@ -151,4 +151,77 @@ modify("crates/ir/src/semantics.rs",lambda s: s.replace(
     "Op::Fp(crate::native_fp_vector_semantics::FpOp::Load { .. })\n").replace(
     "Op::Fp(crate::native_fp_vector_semantics::FpOp::Store { .. }) \n",
     "Op::Fp(crate::native_fp_vector_semantics::FpOp::Store { .. })\n"))
+
+# Remaining references introduced independently on main.  In exhaustive
+# matches the canonical alternatives already exist; do not duplicate them.
+def remove_retired_alternatives(s):
+    s=re.sub(r'\s*\|\s*Op::(?:Load|Store)(?:I32|I64|Ptr64|Pointer)\((?:\.\.|_)\)', '', s)
+    s=re.sub(r'\s*\|\s*Op::Call(?:I32|I64|Ptr64|Pointer|Void)\s*\{\s*\.\.\s*\}', '', s)
+    return s
+modify("crates/ir/src/body_features.rs",remove_retired_alternatives)
+modify("crates/ir/src/typed_memory_provenance.rs",lambda s: replace_exact(s,
+    "Op::CallI32{symbol,..}|Op::CallI64{symbol,..}|Op::CallPtr64{symbol,..}\n                |Op::CallPointer{symbol,..}|Op::CallVoid{symbol,..}",
+    "Op::CallDirectTyped{symbol,..}"))
+modify("crates/ir/tests/unit/native_opcode_text.rs",lambda s:s.replace("Op::CallI32","Op::CallDirectTyped"))
+modify("crates/backend/src/native_integer.rs",lambda s:remove_retired_alternatives(
+    s.replace("| Op::PtrOffset {..} | Op::LoadI32(_) | Op::LoadI64(_)\n        | Op::LoadPointer(_) | Op::StoreI32(..) | Op::StoreI64(..)\n        | Op::StorePointer(..))",
+        "| Op::PtrOffset {..} | Op::LoadTyped{..} | Op::StoreTyped{..}))")))
+modify("crates/backend-wasm/src/scalar.rs",lambda s:replace_exact(s,
+    "| Op::LoadI32(..) | Op::LoadI64(..) | Op::LoadPtr64(..) | Op::LoadPointer(..)\n            | Op::StoreI32(..) | Op::StoreI64(..) | Op::StorePtr64(..) | Op::StorePointer(..)",
+    "| Op::LoadTyped{..} | Op::StoreTyped{..}"))
+
+# M6 load reuse must distinguish exact SSA TypeIds (including distinct
+# function-pointer signatures), and only skip disjoint *32-bit* stores.
+def reconcile_memoryssa_loads(s):
+    s=s.replace("TypedFunction, TypedSsaModule","ResultType, TypedInstruction, TypedFunction, TypedSsaModule")
+    s=s.replace("enum LoadKind { I32, I64, Ptr64, Narrow(u8, bool) }",
+        "enum LoadKind { Typed(u32), Narrow(u8, bool) }")
+    s=replace_exact(s,"fn key(op: &Op) -> Option<(LoadKind, ValueId)> {\n    match op {\n        Op::LoadI32(p) => Some((LoadKind::I32, *p)),\n        Op::LoadI64(p) => Some((LoadKind::I64, *p)),\n        Op::LoadPtr64(p) => Some((LoadKind::Ptr64, *p)),",
+        """fn key(inst: &TypedInstruction) -> Option<(LoadKind, ValueId)> {
+    match &inst.op {
+        Op::LoadTyped{address,..} => match inst.ty {
+            ResultType::Value(ty)=>Some((LoadKind::Typed(ty.0),*address)),
+            ResultType::Effect=>None,
+        },""")
+    s=s.replace("    f: &TypedFunction,\n)", "    f: &TypedFunction,\n    i32_ty: Option<compiler_ir::types::TypeId>,\n)")
+    s=replace_exact(s,"    let direct_scalar_stores: HashMap<u32, u32>",
+        """    let value_types: HashMap<_,_> = f.blocks.iter().flat_map(|b|
+        b.params.iter().map(|p|(p.id,p.ty)).chain(b.instructions.iter().filter_map(|i|
+            match i.ty {ResultType::Value(ty)=>Some((i.id,ty)),_=>None}))).collect();
+    let direct_scalar_stores: HashMap<u32, u32>""")
+    s=s.replace("Op::StoreI32(address, _) =>","Op::StoreTyped{address,value,..} if i32_ty.is_some() && value_types.get(&value).copied()==i32_ty =>")
+    s=s.replace("key(&inst.op)","key(inst)").replace("kind == LoadKind::I32","i32_ty.is_some_and(|ty|kind==LoadKind::Typed(ty.0))")
+    s=s.replace("module.functions.iter().map(plan_redundant_loads)",
+        "module.functions.iter().map(|f|plan_redundant_loads(f,module.types.legacy(compiler_ir::Type::I32).ok()))")
+    return s
+modify("crates/opt/src/typed_memory_ssa_loads.rs",reconcile_memoryssa_loads)
+
+# Test-only constructors with an existing explicit result TypeId.
+# These paths do not infer a value's type from its opcode.
+def migrate_explicit_test(s):
+    s=re.sub(r'Op::Load(?:I32|I64|Ptr64|Pointer)\((\w+(?:\([^()]*\))?)\)',r'Op::LoadTyped{address:\1,alignment:1}',s)
+    s=re.sub(r'Op::Store(?:I32|I64|Ptr64|Pointer)\((\w+(?:\([^()]*\))?),\s*(\w+(?:\([^()]*\))?)\)',r'Op::StoreTyped{address:\1,value:\2,alignment:1}',s)
+    return re.sub(r'Op::Call(?:I32|I64|Ptr64|Pointer|Void)\b','Op::CallDirectTyped',s)
+for path in [
+    "crates/backend-riscv64/tests/leaf.rs",
+    "crates/backend-wasm/tests/scalar_fp.rs",
+    "crates/backend-x86/tests/bt4_generated_production.rs",
+    "crates/backend-x86/tests/exception_physical_runtime.rs",
+    "crates/backend-x86/tests/support/x7_s4_indirect_pointer_inventory.rs",
+    "crates/backend-x86/tests/x7_g10_n10_real_ssa_native.rs",
+    "crates/backend-x86/tests/x7_g10_n7_real_ssa_native.rs",
+    "crates/backend-x86/tests/x7_g10_n8_fault_context_native.rs",
+    "crates/backend-x86/tests/x7_ip7i_folded_sib_memory.rs",
+    "crates/opt/tests/m6_overhead.rs",
+    "crates/opt/tests/m6_typeid_memoryssa_stress.rs",
+    "crates/opt/tests/review_aarch64_16incoming_two_calls.rs",
+    "crates/opt/tests/review_aarch64_local_wide_call_frame.rs",
+    "crates/opt/tests/review_aarch64_mixed_global_escape_loop.rs",
+    "crates/opt/tests/review_aarch64_mixed_phi_critical_call.rs",
+    "crates/opt/tests/review_aarch64_nested_same_successor_phi.rs",
+    "crates/opt/tests/review_aarch64_overlap_dual_callback.rs",
+    "crates/opt/tests/review_aarch64_two_wide_call_frame.rs",
+]:
+    modify(path,migrate_explicit_test)
+
 print("RESOLVED_PATH_COUNT",len(stages))
