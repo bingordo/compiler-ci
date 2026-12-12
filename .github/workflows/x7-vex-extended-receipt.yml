@@ -1,0 +1,131 @@
+name: X7 VEX extended receipt census
+
+# Temporary exact-source diagnostic for #4860/#4744. It builds the pinned
+# parser and XED export, proves the existing VEX cohort plus the remaining
+# BMI/extract candidates, and uploads matched/blocked receipts. It does not
+# modify or admit compiler production tables.
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/x7-vex-extended-receipt.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  receipt:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      COMPILER_SHA: aea605822bface27fed03cd86a21b3b33ddd758a
+      INTEL_SDM_SHA: 35eface1b7ee003a1cda95005ec5fd83de658a64
+      ISL_PARSER_SHA: 16260979137c38339743a04b7fd5d9f0fa8a6ee5
+      XED_SHA: 0bcb6237345c5066726dcc08b3d87928df3b5b26
+    steps:
+      - name: Checkout exact compiler source
+        uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: aea605822bface27fed03cd86a21b3b33ddd758a
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+          path: compiler
+      - name: Record exact source and target features
+        run: |
+          set -euo pipefail
+          cd compiler
+          test "$(git rev-parse HEAD)" = "$COMPILER_SHA"
+          git rev-parse HEAD
+          grep -m1 -oE 'bmi1|bmi2' /proc/cpuinfo | sort -u || true
+      - uses: ocaml/setup-ocaml@v3
+        with:
+          ocaml-compiler: 5.4.1
+      - name: Install parser and proof dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libgmp-dev pkg-config cmake libz3-dev
+          python3 -m venv /tmp/x7-venv
+          /tmp/x7-venv/bin/pip install --disable-pip-version-check \
+            z3-solver==4.13.4.0
+      - name: Build pinned Intel AST exporter
+        run: |
+          set -euo pipefail
+          git clone --filter=blob:none https://github.com/IntelLabs/isa-tools.git /tmp/isa-tools
+          git -C /tmp/isa-tools checkout "$ISL_PARSER_SHA"
+          git -C /tmp/isa-tools submodule update --init --recursive
+          cp compiler/tools/x86_isl_ast_export.ml compiler/tools/x86_isl_ast_json.ml /tmp/isa-tools/bin/
+          cat >> /tmp/isa-tools/bin/dune <<'EOF'
+          (executable
+           (name x86_isl_ast_export)
+           (modules x86_isl_ast_export x86_isl_ast_json)
+           (libraries libISA yojson))
+          EOF
+          cd /tmp/isa-tools
+          opam install --switch="$GITHUB_WORKSPACE" . --deps-only --yes
+          opam exec --switch="$GITHUB_WORKSPACE" -- dune build bin/x86_isl_ast_export.exe
+          test -x _build/default/bin/x86_isl_ast_export.exe
+      - name: Fetch pinned original semantics subset
+        run: |
+          set -euo pipefail
+          git clone --filter=blob:none --sparse https://github.com/intel/SDM.git /tmp/intel-sdm
+          git -C /tmp/intel-sdm fetch --depth 1 origin "$INTEL_SDM_SHA"
+          git -C /tmp/intel-sdm checkout "$INTEL_SDM_SHA"
+          git -C /tmp/intel-sdm sparse-checkout set data/instruction
+          mkdir -p /tmp/isl-subset
+          for name in ANDN BLSI BLSMSK BLSR SARX-SHLX-SHRX BEXTR BZHI PDEP PEXT; do
+            cp "/tmp/intel-sdm/data/instruction/$name.xml" /tmp/isl-subset/
+          done
+          ls -l /tmp/isl-subset
+      - name: Build pinned XED export
+        run: |
+          set -euo pipefail
+          git clone --filter=blob:none https://github.com/intelxed/xed.git /tmp/xed
+          git -C /tmp/xed checkout "$XED_SHA"
+          git clone https://github.com/intelxed/mbuild.git /tmp/mbuild
+          cd /tmp/xed
+          ./mfile.py --no-encoder
+          cd /tmp
+          python3 xed/pysrc/xed_to_db.py --xed-dgen /tmp/xed/obj/dgen \
+            --out /tmp/xed-upstream.json --compact
+          test "$(jq '.Instructions|length' /tmp/xed-upstream.json)" -gt 10000
+      - name: Prove extended source/XED/native VEX cohort
+        run: |
+          set -euo pipefail
+          cd compiler
+          /tmp/x7-venv/bin/python tools/x7_vex_scalar_proof_batch.py \
+            --xml-dir /tmp/isl-subset \
+            --xed-json /tmp/xed-upstream.json \
+            --parser /tmp/isa-tools/_build/default/bin/x86_isl_ast_export.exe \
+            --workers 2 --model-workers 2 \
+            --out /tmp/x7-vex-extended-proof.json
+          /tmp/x7-venv/bin/python - <<'PY'
+          import json
+          r = json.load(open('/tmp/x7-vex-extended-proof.json'))
+          print('X7_MATCHED', sorted(x['iform'] for x in r['matched']))
+          print('X7_BLOCKED', sorted((x['iform'], x['reason'], x.get('detail','')) for x in r['blocked']))
+          print('X7_BLSI', [(x['iform'], x.get('xed_flag_contract', {}).get('status')) for x in r['matched'] if x['iform'].startswith('BLSI_')])
+          PY
+          /tmp/x7-venv/bin/python tools/x7_vex_native_receipt_bridge.py \
+            --proof-batch /tmp/x7-vex-extended-proof.json \
+            --xed-json /tmp/xed-upstream.json --native \
+            --out /tmp/x7-vex-extended-native.json
+          /tmp/x7-venv/bin/python - <<'PY'
+          import json
+          r = json.load(open('/tmp/x7-vex-extended-native.json'))
+          print('X7_NATIVE', sorted((x['iform'], x['native_status'], x['native_cases']) for x in r['native']))
+          bad = [x for x in r['native'] if x['native_status'] != 'value_and_preserved_or_constant_flags_match']
+          if bad:
+              raise SystemExit('native receipt failed: ' + repr(bad))
+          PY
+      - name: Upload extended receipts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: x7-vex-extended-receipt
+          path: |
+            /tmp/x7-vex-extended-proof.json
+            /tmp/x7-vex-extended-native.json
+          if-no-files-found: ignore
