@@ -24,7 +24,7 @@ on:
     paths:
       - '.github/workflows/edg-yarpgen.yml'
   schedule:
-    # Both hours are overnight in Pacific standard and daylight time.
+    # Overnight preference, not a deadline: GitHub may deliver schedules late.
     - cron: '23 8,10 * * *'
   workflow_dispatch:
     inputs:
@@ -54,23 +54,32 @@ permissions:
   contents: read
 concurrency:
   group: edg-yarpgen-${{ inputs.source_ref || 'cranelift-codegen' }}-${{ inputs.count || '10' }}-${{ inputs.start_seed || '12345' }}-${{ inputs.profile || 'constrained' }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 jobs:
   detect:
     runs-on: ubuntu-24.04
     outputs:
       source_sha: ${{ steps.source.outputs.sha }}
       run_tests: ${{ steps.decision.outputs.run_tests }}
+      start_seed: ${{ steps.seed.outputs.start_seed }}
     steps:
-      - name: Enforce overnight admission for scheduled detection
-        if: github.event_name == 'schedule'
+      - name: Resolve reproducible cohort seed
+        id: seed
         shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          REQUESTED_SEED: ${{ inputs.start_seed || '12345' }}
         run: |
-          hour="$(date -u +%H)"
-          if (( 10#$hour < 8 || 10#$hour > 10 )); then
-            echo '::error::Outside overnight campaign admission window'
-            exit 1
+          set -euo pipefail
+          seed="$REQUESTED_SEED"
+          if [[ "$EVENT" == schedule ]]; then
+            # Run number is stable on rerun; reserve 1000 seeds per cohort.
+            seed=$(( 12345 + (GITHUB_RUN_NUMBER % 1000000) * 1000 ))
           fi
+          [[ "$seed" =~ ^[0-9]{1,10}$ ]]
+          (( 10#$seed <= 2147482647 ))
+          echo "start_seed=$seed" >> "$GITHUB_OUTPUT"
+          echo "YARPGen start seed: $seed" >> "$GITHUB_STEP_SUMMARY"
       - name: Resolve current EDG Rust source commit
         id: source
         env:
@@ -87,7 +96,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/edg-yarpgen-completed
-          key: edg-yarpgen-v3-${{ steps.source.outputs.sha }}-${{ inputs.count || '10' }}-${{ inputs.start_seed || '12345' }}-${{ inputs.profile || 'constrained' }}
+          key: edg-yarpgen-v3-${{ steps.source.outputs.sha }}-${{ inputs.count || '10' }}-${{ steps.seed.outputs.start_seed }}-${{ inputs.profile || 'constrained' }}
           lookup-only: true
       - name: Decide whether to run
         id: decision
@@ -118,14 +127,6 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: 0
       RUST_TOOLCHAIN_VERSION: 1.99.1
     steps:
-      - name: Recheck overnight admission before scheduled differential
-        if: github.event_name == 'schedule'
-        run: |
-          hour="$(date -u +%H)"
-          if (( 10#$hour < 8 || 10#$hour > 10 )); then
-            echo '::error::Outside overnight campaign admission window'
-            exit 1
-          fi
       - name: Check out Rust bindings
         uses: actions/checkout@v4
         with:
@@ -272,7 +273,7 @@ jobs:
             --edg-option=--c11 \
             --edg-option=--gcc \
             --out "$PWD/m6-yarpgen-report" \
-            --start-seed "${{ inputs.start_seed || '12345' }}" --count "${{ inputs.count || '10' }}" \
+            --start-seed "${{ needs.detect.outputs.start_seed }}" --count "${{ inputs.count || '10' }}" \
             --clang clang --timeout 45 --memory-mb 2048 \
             "${generator_options[@]}"
           python3 - <<'PY'
@@ -323,7 +324,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/edg-yarpgen-completed
-          key: edg-yarpgen-v3-${{ needs.detect.outputs.source_sha }}-${{ inputs.count || '10' }}-${{ inputs.start_seed || '12345' }}-${{ inputs.profile || 'constrained' }}
+          key: edg-yarpgen-v3-${{ needs.detect.outputs.source_sha }}-${{ inputs.count || '10' }}-${{ needs.detect.outputs.start_seed }}-${{ inputs.profile || 'constrained' }}
       - name: Save incremental Rust cache
         if: ${{ success() && steps.rust-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v4
