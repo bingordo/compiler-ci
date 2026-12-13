@@ -7,7 +7,7 @@ permissions:
 jobs:
   merge:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
         with:
@@ -24,15 +24,41 @@ jobs:
           test "$(git rev-parse HEAD)" = d5ca73a9b6c77d68ab553634359fb8a7045889ff
           git config user.name 'compiler-ci'
           git config user.email 'compiler-ci@users.noreply.github.com'
+          mkdir -p "$RUNNER_TEMP/asm-merge"
           rc=0
-          bash tools/merge-helper.sh d5ca73a9b6c77d68ab553634359fb8a7045889ff a9712c8053849e7179b49921d67f62fe40096f21 "$RUNNER_TEMP/asm-merge" || rc=$?
-          for name in stat.txt tree.txt unmerged.txt conflicts.diff status.txt merge.log; do
-            if test -f "$RUNNER_TEMP/asm-merge/$name"; then
-              echo "=== $name ==="
-              cat "$RUNNER_TEMP/asm-merge/$name"
-            fi
-          done
-          exit "$rc"
+          git merge --no-commit --no-ff a9712c8053849e7179b49921d67f62fe40096f21 || rc=$?
+          test "$rc" = 1
+          test "$(git diff --name-only --diff-filter=U)" = crates/backend/src/lib.rs
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("crates/backend/src/lib.rs")
+          s = p.read_text()
+          import re
+          pattern = r"(?m)^<<<<<<< HEAD\n(.*?)^=======\n(.*?)^>>>>>>> [^\n]+\n"
+          def resolve(m):
+              assert "pub mod constant_division;" in m[1]
+              assert "pub mod constant_pool;" in m[1]
+              assert "pub mod tuning;" in m[1]
+              assert all(f"pub mod {x};" in m[2] for x in ("asm_strings", "asm_numeric", "asm_operands", "asm_statement"))
+              return m[1].rstrip() + "\n\n" + m[2]
+          s,n = re.subn(pattern, resolve, s, flags=re.S)
+          assert n == 1
+          p.write_text(s)
+          PY
+          git add crates/backend/src/lib.rs
+          test -z "$(git ls-files -u)"
+          git write-tree | tee "$RUNNER_TEMP/asm-merge/tree.txt"
+          git diff --cached --binary > "$RUNNER_TEMP/asm-merge/merged.patch"
+          git diff --cached --stat
+          git diff --cached --check
+          git diff --cached --raw
+          cat "$RUNNER_TEMP/asm-merge/merged.patch"
+      - name: Test resolved assembler tree
+        working-directory: compiler
+        run: |
+          set -euo pipefail
+          cargo test -p compiler-backend --lib asm_
+          cargo test -p compiler-backend-x86 --test att_asm --test att_module --test att_text_alignment --test att_gcc_clang_compat
       - uses: actions/upload-artifact@v4
         if: always()
         with:
