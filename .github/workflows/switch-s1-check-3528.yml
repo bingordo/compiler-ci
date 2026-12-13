@@ -1,0 +1,75 @@
+name: Temporary S2 iterative switch validation
+on:
+  push:
+    branches:
+      - 'switch-s1-check-3528'
+    paths:
+      - '.github/workflows/switch-s1-check-3528.yml'
+  pull_request:
+    paths:
+      - '.github/workflows/switch-s1-check-3528.yml'
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: 17b60c576f8a449b2b2f411c0c07e57b8d169455
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - name: Verify exact revision
+        working-directory: compiler
+        run: test "$(git rev-parse HEAD)" = '17b60c576f8a449b2b2f411c0c07e57b8d169455'
+      - name: Inventory switch case consumers
+        working-directory: compiler
+        run: |
+          git grep -n -E 'SwitchCase|case\.key|constant_edge\(' -- '*.rs' | tee /tmp/switch-consumers.log
+      - name: Use public pinned Mini-C dependency
+        run: git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: compiler/tools/mini-c-driver -> target
+          key: switch-source
+      - name: Verify shared dispatch tree
+        working-directory: compiler
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path("Cargo.toml")
+          s=p.read_text()
+          assert '"crates/driver", ' in s
+          p.write_text(s.replace('"crates/driver", ', ''))
+          PY
+          cargo check --keep-going -p compiler-ir -p compiler-opt -p compiler-backend-x86 --all-targets
+          cargo test -p compiler-ir --test switch_cfg
+          cargo test -p compiler-opt --lib switch
+          cargo test -p compiler-opt --lib typed_switch_value_table
+          cargo test -p compiler-backend-x86 --test switch_table_physical --test switch_local_transfer
+          cargo test -p compiler-backend --lib switch_
+          cargo test -p compiler-backend-x86 --lib switch_classifier
+          cargo test -p compiler-backend-x86 --lib target_features
+          cargo test -p compiler-backend-x86 --test switch_classifier_native -- --nocapture
+          cargo test -p compiler-backend-x86 --lib switch_classifier -- --nocapture
+          cargo check --keep-going -p compiler-backend-x86 -p compiler-backend-aarch64 -p compiler-backend-riscv64 -p compiler-backend-wasm
+      - name: Verify canonical switch and real native execution
+        run: |
+          set -o pipefail
+          cargo test --manifest-path compiler/tools/mini-c-driver/Cargo.toml --test switch_native --test goto_labels 2>&1 | tee /tmp/switch-check.log
+      - name: Preserve compiler diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: switch-compile-diagnostics
+          path: |
+            /tmp/switch-check.log
+            /tmp/switch-consumers.log
+          if-no-files-found: warn
+          retention-days: 7
