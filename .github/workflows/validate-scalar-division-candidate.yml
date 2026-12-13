@@ -1,0 +1,52 @@
+name: Scalar division candidate arithmetic validation
+# Fresh-main validation target: ae974e2e6e332268620cfc835274bc4b7280afec
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/validate-scalar-division-candidate.yml'
+permissions:
+  contents: read
+jobs:
+  arithmetic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: ae974e2e6e332268620cfc835274bc4b7280afec
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - name: Verify exact source and run standalone arithmetic tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          test "$sha" = ae974e2e6e332268620cfc835274bc4b7280afec
+          echo "Compiler source SHA: $sha" | tee -a "$GITHUB_STEP_SUMMARY"
+          rustc --version
+          # Compile the actual source module as a minimal library; its
+          # public API and integration test source are used unchanged.
+          work="$(mktemp -d)"
+          printf '#[path = "%s"]\npub mod constant_division;\n' "$PWD/crates/backend/src/constant_division.rs" > "$work/lib.rs"
+          rustc --edition=2021 --crate-name compiler_backend --crate-type rlib "$work/lib.rs" -o "$work/libcompiler_backend.rlib"
+          rustc --edition=2021 --test crates/backend/tests/constant_division.rs --extern compiler_backend="$work/libcompiler_backend.rlib" -o "$work/test"
+          "$work/test" --nocapture | tee "$work/result"
+          grep -F 'test result: ok. 5 passed; 0 failed' "$work/result"
+          echo "Standalone Rust arithmetic tests passed at $sha" >> "$GITHUB_STEP_SUMMARY"
+      - name: Check generated forms
+        run: |
+          python3 tools/regen_x86_scalar_misc_forms.py --check
+          python3 tools/regen_x86_gp_recipes.py --check
+      - name: Run shared constant division recipe tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > Cargo.toml <<'EOF'
+          [workspace]
+          resolver = "2"
+          members = ["crates/ir", "crates/opt", "crates/backend", "crates/backend-x86"]
+          EOF
+          cargo test -p compiler-backend-x86 --test division_native -- --nocapture
+          cargo test -p compiler-backend --test constant_division -- --nocapture | tee "$RUNNER_TEMP/shared-division.log"
+          grep -F 'test result: ok. 5 passed; 0 failed' "$RUNNER_TEMP/shared-division.log"
