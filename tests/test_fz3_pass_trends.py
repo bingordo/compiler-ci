@@ -30,7 +30,12 @@ class TrendsTest(unittest.TestCase):
     def rows(self, visits=3, edits=1):
         return [{
             "mode": mode, "stage": stage,
-            "visits": str(visits if mode == "disabled" else 0),
+            "visits": str(
+                visits if mode == "disabled" and stage not in {
+                    f"{phase}.{name}" for phase in ("core", "retry")
+                    for name in ("pre_inline_promotion", "inlining", "constant_fold", "if_conversion")
+                } else 0
+            ),
             "edits": str(edits if mode == "disabled" and stage == "core.dce" else 0),
         } for mode in trends.MODES for stage in trends.STAGES]
 
@@ -128,6 +133,19 @@ class TrendsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "inconsistent core"):
             self.reconcile()
         self.assertFalse((self.history / "pass_runs.tsv").exists())
+
+    def test_enabled_inline_with_conditional_post_promotion_and_disabled_retry(self):
+        rows = self.rows()
+        for row in rows:
+            if row["mode"] != "scalar":
+                continue
+            stage = row["stage"]
+            if stage.startswith("core.") and stage not in ("core.constant_fold", "core.if_conversion"):
+                row["visits"] = "1" if stage == "core.post_inline_promotion" else "3"
+            elif stage in ("ctfe", "native_integer"):
+                row["visits"] = "3"
+        self.report(rows=rows)
+        self.reconcile()
 
     def test_reprocessing_same_run_with_altered_report_does_not_rewrite_history(self):
         self.report()
