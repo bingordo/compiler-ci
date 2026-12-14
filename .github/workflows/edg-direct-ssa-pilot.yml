@@ -262,6 +262,56 @@ jobs:
           done
           cargo build --manifest-path tools/edg-driver/Cargo.toml
 
+      - name: Executable oracles for formerly unsupported C fixtures
+        if: ${{ !cancelled() && steps.edg_build.outcome == 'success' }}
+        working-directory: edgcpp/build/gcc-release
+        run: |
+          set -euo pipefail
+          source environment.sh
+          binary="../../../compiler/tools/edg-driver/target/debug/compiler-edg-driver"
+          fixtures="../../../compiler/tools/edg-driver/tests/fixtures"
+          failures=0
+          check_feature() {
+            local file="$1" required="$2" declarations="$3" body="$4"
+            local source="$fixtures/$file"
+            rm -f feature.o feature.log feature_gcc feature_native
+            printf '%s\n' "$declarations" "int main(void) { $body return 0; }" >feature_driver.c
+            if ! gcc -std=c11 -O2 "$source" feature_driver.c -o feature_gcc || ! ./feature_gcc; then
+              echo "GCC oracle failed: $file"; failures=$((failures+1)); return
+            fi
+            if "$binary" feature.o --c11 "$source" >feature.log 2>&1; then
+              if gcc -std=c11 -O2 feature.o feature_driver.c -o feature_native && ./feature_native; then
+                echo "PASS $file"; echo "PASS $file" >>"$GITHUB_STEP_SUMMARY"
+              else
+                echo "WRONG RESULT $file"; failures=$((failures+1))
+              fi
+            else
+              cat feature.log
+              if [[ "$required" = yes || -e feature.o ]]; then
+                echo "UNEXPECTED REJECTION $file"; failures=$((failures+1))
+              else
+                echo "UNSUPPORTED $file"; echo "UNSUPPORTED $file" >>"$GITHUB_STEP_SUMMARY"
+              fi
+            fi
+          }
+          check_feature 'edg_native_d3_calls_bad_void.c' yes 'int edg_d3_bad_void(int);' 'for(int i=-15;i<=15;i++) if(edg_d3_bad_void(i)!=i)return 1;'
+          check_feature 'edg_native_d3c_bad_pointer.c' yes 'int edg_d3c_bad_pointer(int**,int);' 'int x=-17,*p=&x; if(edg_d3c_bad_pointer(&p,1)!=x||edg_d3c_bad_pointer(0,0)!=3)return 1;'
+          check_feature 'edg_native_c99_bad_pointer_update.c' yes 'int edg_c99_bad_pointer_update(int*);' 'int x=-5; for(int i=-4;i<8;i++) if(edg_c99_bad_pointer_update(&x)!=i||x!=i)return 1;'
+          check_feature 'edg_native_c99_bad_value_update.c' no 'int edg_c99_bad_value_update(int);' 'for(int i=-12;i<12;i++)if(edg_c99_bad_value_update(i)!=i)return 1;'
+          check_feature 'edg_native_c99_bad_unbounded_for.c' no 'unsigned edg_c99_bad_unbounded_for(unsigned);' 'for(unsigned i=0;i<20;i++)if(edg_c99_bad_unbounded_for(i)!=i)return 1;'
+          check_feature 'edg_native_pointer_memory_bad_local.c' yes 'int edg_ptr_bad_local(int*);' 'for(int x=-15;x<16;x++)if(edg_ptr_bad_local(&x)!=x)return 1;'
+          check_feature 'edg_native_byte_strings_bad_short.c' yes 'int edg_bad_byte_short(unsigned short*);' 'unsigned short x[]={0,1,32768,65535};for(unsigned i=0;i<4;i++)if(edg_bad_byte_short(x+i)!=(int)x[i])return 1;'
+          check_feature 'edg_native_pointer_memory_bad_unsigned_index.c' no 'unsigned edg_ptr_bad_unsigned_index(unsigned*,unsigned);' 'unsigned x[]={0,1,0x80000000U,~0U};for(unsigned i=0;i<4;i++)if(edg_ptr_bad_unsigned_index(x,i)!=x[i])return 1;'
+          check_feature 'edg_native_byte_strings_bad_unsigned_index.c' no 'int edg_bad_byte_unsigned_index(const unsigned char*,unsigned);' 'unsigned char x[]={0,1,128,255};for(unsigned i=0;i<4;i++)if(edg_bad_byte_unsigned_index(x,i)!=x[i])return 1;'
+          check_feature 'edg_native_pointer_calls_bad_void.c' yes 'int edg_call_bad_void(int*); int edg_external_void(void*p){return *(int*)p+3;}' 'int x=8;if(edg_call_bad_void(&x)!=11)return 1;'
+          check_feature 'edg_native_pointer_calls_bad_nested.c' no 'int edg_call_bad_nested(int); int edg_external_i32(int n){return n+3;} int edg_external_i32_twice(int n){return n*2;}' 'for(int x=-15;x<16;x++)if(edg_call_bad_nested(x)!=x*2+3)return 1;'
+          check_feature 'edg_native_local_arrays_bad_short.c' yes 'int edg_bad_short_array(int);' 'int x[]={-32768,-1,0,1,32767};for(unsigned i=0;i<5;i++)if(edg_bad_short_array(x[i])!=x[i])return 1;'
+          check_feature 'edg_native_local_arrays_bad_ptrlocal.c' no 'int edg_bad_pointer_local(int);' 'for(int x=-15;x<16;x++)if(edg_bad_pointer_local(x)!=x)return 1;'
+          check_feature 'edg_native_struct_fields_bad_arrow.c' yes 'struct R{int value;}; int edg_bad_record_arrow(struct R*);' 'struct R x={-17};if(edg_bad_record_arrow(&x)!=x.value)return 1; x.value=99;if(edg_bad_record_arrow(&x)!=99)return 1;'
+          check_feature 'edg_native_d3_bad_float.c' no 'double edg_d3_bad_float(unsigned);' 'unsigned x[]={0,1,0x80000000U,~0U};for(unsigned i=0;i<4;i++)if(edg_d3_bad_float(x[i])!=(double)x[i])return 1;'
+          check_feature 'edg_native_d3_bad_pointer.c' no 'int edg_d3_bad_pointer(int**);' 'int x=-47,*p=&x;if(edg_d3_bad_pointer(&p)!=x)return 1;'
+          test "$failures" = 0
+
       - name: EDG TypeId-native source producer contract
         if: ${{ !cancelled() && steps.edg_build.outcome == 'success' }}
         working-directory: compiler
@@ -429,15 +479,15 @@ jobs:
             ./compiler_edg_sc_state
             # Top-level goto is already supported by main. Verify native execution.
             "$binary" edg_cfg_goto.o --c11 edg_native_cfg_bad_goto.c
-            cat >edg_cfg_goto_driver.c <<'EOF'
-            int edg_cfg_bad_goto(int);
-            int main(void) {
-                const int values[] = {-2147483647-1,-91,-1,0,1,91,2147483647};
-                for (unsigned i=0;i<sizeof(values)/sizeof(values[0]);++i)
-                    if (edg_cfg_bad_goto(values[i])!=values[i]) return 1;
-                return 0;
-            }
-            EOF
+          cat >edg_cfg_goto_driver.c <<'EOF'
+          int edg_cfg_bad_goto(int);
+          int main(void) {
+              const int values[] = {-2147483647-1,-91,-1,0,1,91,2147483647};
+              for (unsigned i=0;i<sizeof(values)/sizeof(values[0]);++i)
+                  if (edg_cfg_bad_goto(values[i])!=values[i]) return 1;
+              return 0;
+          }
+          EOF
             gcc -std=c11 -O2 edg_native_cfg_bad_goto.c edg_cfg_goto_driver.c -o gcc_edg_goto
             gcc -std=c11 -O2 edg_cfg_goto.o edg_cfg_goto_driver.c -o compiler_edg_goto
             ./gcc_edg_goto
@@ -489,32 +539,23 @@ jobs:
             # C _Bool and short ABI admission are existing mainline features.
             "$binary" edg_d3_bool.o --c11 edg_native_d3_bad_bool.c
             "$binary" edg_d3_short.o --c11 edg_native_d3_bad_short.c
-            cat >edg_d3_narrow_driver.c <<'EOF'
-            _Bool edg_d3_bad_bool(unsigned);
-            long long edg_d3_bad_short(short);
-            int main(void) {
-                const unsigned vals[] = {0,1,2,0x80000000U,~0U};
-                for (unsigned i=0;i<sizeof(vals)/sizeof(vals[0]);++i)
-                    if (edg_d3_bad_bool(vals[i])!=(vals[i]!=0)) return 1;
-                const short shorts[] = {-32768,-123,-1,0,1,123,32767};
-                for (unsigned i=0;i<sizeof(shorts)/sizeof(shorts[0]);++i)
-                    if (edg_d3_bad_short(shorts[i])!=(long long)shorts[i]) return 2;
-                return 0;
-            }
-            EOF
+          cat >edg_d3_narrow_driver.c <<'EOF'
+          _Bool edg_d3_bad_bool(unsigned);
+          long long edg_d3_bad_short(short);
+          int main(void) {
+              const unsigned vals[] = {0,1,2,0x80000000U,~0U};
+              for (unsigned i=0;i<sizeof(vals)/sizeof(vals[0]);++i)
+                  if (edg_d3_bad_bool(vals[i])!=(vals[i]!=0)) return 1;
+              const short shorts[] = {-32768,-123,-1,0,1,123,32767};
+              for (unsigned i=0;i<sizeof(shorts)/sizeof(shorts[0]);++i)
+                  if (edg_d3_bad_short(shorts[i])!=(long long)shorts[i]) return 2;
+              return 0;
+          }
+          EOF
             gcc -std=c11 -O2 edg_native_d3_bad_bool.c edg_native_d3_bad_short.c edg_d3_narrow_driver.c -o gcc_edg_narrow
             gcc -std=c11 -O2 edg_d3_bool.o edg_d3_short.o edg_d3_narrow_driver.c -o compiler_edg_narrow
             ./gcc_edg_narrow
             ./compiler_edg_narrow
-            for source in edg_native_d3_bad_float.c edg_native_d3_bad_pointer.c; do
-              rm -f bad_edg_d3.o bad_edg_d3.log
-              if "$binary" bad_edg_d3.o --c11 "$source" >bad_edg_d3.log 2>&1; then
-                echo "Unsupported EDG D3 C semantics unexpectedly compiled: $source"
-                exit 1
-              fi
-              test ! -e bad_edg_d3.o
-              cat bad_edg_d3.log
-            done
           )
 
       - name: EDG D3 checked direct integer SysV calls versus GCC
@@ -545,7 +586,7 @@ jobs:
               exit 1
             fi
             nm -u edg_d3_variadic_native.o | grep -q 'edg_d3_varargs'
-            for source in edg_native_d3_calls_bad_indirect.c edg_native_d3_calls_bad_void.c; do
+            for source in edg_native_d3_calls_bad_indirect.c; do
               rm -f bad_edg_d3_calls.o bad_edg_d3_calls.log
               if "$binary" bad_edg_d3_calls.o --c11 "$source" >bad_edg_d3_calls.log 2>&1; then
                 echo "Unsupported direct C call unexpectedly compiled: $source"
@@ -593,15 +634,6 @@ jobs:
             gcc -std=c11 -O2 -Wall -Wextra -Werror edg_d3c_ternary.o edg_d3c_logical.o edg_d3c_effect_driver.c -o compiler_edg_d3c_effect
             ./gcc_edg_d3c_effect
             ./compiler_edg_d3c_effect
-            for source in edg_native_d3c_bad_pointer.c; do
-              rm -f bad_d3c.o bad_d3c.log
-              if "$binary" bad_d3c.o --c11 "$source" >bad_d3c.log 2>&1; then
-                echo "Source with unmodeled C expression effects unexpectedly compiled: $source"
-                exit 1
-              fi
-              test ! -e bad_d3c.o
-              cat bad_d3c.log
-            done
           )
 
       - name: EDG C99 for loops and scalar compound SSA updates vs GCC
@@ -625,7 +657,7 @@ jobs:
             gcc -std=c11 -O2 -Wall -Wextra -Werror edg_c99_loops.o edg_native_c99_loops_driver.c -o compiler_edg_c99
             ./gcc_edg_c99
             ./compiler_edg_c99
-            for source in edg_native_c99_bad_break.c edg_native_c99_bad_continue.c edg_native_c99_bad_pointer_update.c edg_native_c99_bad_value_update.c edg_native_c99_bad_unbounded_for.c; do
+            for source in edg_native_c99_bad_break.c edg_native_c99_bad_continue.c; do
               rm -f bad_edg_c99.o bad_edg_c99.log
               if "$binary" bad_edg_c99.o --c11 "$source" >bad_edg_c99.log 2>&1; then
                 echo "Unsupported native C99 control/effect semantics unexpectedly compiled: $source"
@@ -658,7 +690,7 @@ jobs:
             gcc -std=c11 -O2 -Wall -Wextra -Werror edg_ptr_native.o edg_native_pointer_memory_driver.c -o compiler_edg_ptr
             ./gcc_edg_ptr
             ./compiler_edg_ptr
-            for source in edg_native_pointer_memory_bad_volatile.c edg_native_pointer_memory_bad_local.c edg_native_byte_strings_bad_short.c edg_native_pointer_memory_bad_unsigned_index.c; do
+            for source in edg_native_pointer_memory_bad_volatile.c; do
               rm -f bad_edg_ptr.o bad_edg_ptr.log
               if "$binary" bad_edg_ptr.o --c11 "$source" >bad_edg_ptr.log 2>&1; then
                 echo "Unsupported native C pointer source unexpectedly compiled: $source"
@@ -690,7 +722,7 @@ jobs:
             gcc -std=c11 -O2 -Wall -Wextra -Werror edg_byte_native.o edg_native_byte_strings_driver.c -o compiler_edg_byte
             ./gcc_edg_byte
             ./compiler_edg_byte
-            for source in edg_native_byte_strings_bad_volatile.c edg_native_byte_strings_bad_const_store.c edg_native_byte_strings_bad_short.c edg_native_byte_strings_bad_unsigned_index.c; do
+            for source in edg_native_byte_strings_bad_volatile.c edg_native_byte_strings_bad_const_store.c; do
               rm -f bad_byte_native.o bad_byte.log
               if "$binary" bad_byte_native.o --c11 "$source" >bad_byte.log 2>&1; then
                 echo "EDG byte source unexpectedly accepted unsupported code: $source"
@@ -723,7 +755,7 @@ jobs:
             ./compiler_edg_ptr_calls >native_pointer_call.out
             test "$(cat gcc_pointer_call.out)" = "$(cat native_pointer_call.out)"
             test "$(cat native_pointer_call.out)" = 'EDG native pointer direct call to libc puts'
-            for source in edg_native_pointer_calls_bad_void.c edg_native_pointer_calls_bad_nested.c edg_native_pointer_calls_bad_qualifier.c; do
+            for source in edg_native_pointer_calls_bad_qualifier.c; do
               rm -f bad_ptr_call_native.o bad_ptr_call.log
               if "$binary" bad_ptr_call_native.o --c11 "$source" >bad_ptr_call.log 2>&1; then
                 echo "Unsupported pointer call source unexpectedly compiled: $source"
@@ -754,7 +786,7 @@ jobs:
             gcc -std=c11 -O2 -Wall -Wextra -Werror edg_arrays_native.o edg_native_local_arrays_driver.c -o compiler_edg_arrays
             ./gcc_edg_arrays
             ./compiler_edg_arrays
-            for source in edg_native_local_arrays_bad_vla.c edg_native_local_arrays_bad_init.c edg_native_local_arrays_bad_short.c edg_native_local_arrays_bad_ptrlocal.c; do
+            for source in edg_native_local_arrays_bad_vla.c edg_native_local_arrays_bad_init.c; do
               rm -f bad_edg_arrays.o bad_edg_arrays.log
               if "$binary" bad_edg_arrays.o --c11 "$source" >bad_edg_arrays.log 2>&1; then
                 echo "Unsupported EDG native automatic array source unexpectedly compiled: $source"
@@ -819,7 +851,7 @@ jobs:
             gcc -std=c11 -O2 -Wall -Wextra -Werror edg_struct_native.o edg_native_struct_fields_driver.c -o compiler_edg_struct
             ./gcc_edg_struct
             ./compiler_edg_struct
-            for source in edg_native_struct_fields_bad_bitfield.c edg_native_struct_fields_bad_initializer.c edg_native_struct_fields_bad_union.c edg_native_struct_fields_bad_short.c edg_native_struct_fields_bad_arrow.c; do
+            for source in edg_native_struct_fields_bad_bitfield.c edg_native_struct_fields_bad_initializer.c edg_native_struct_fields_bad_union.c edg_native_struct_fields_bad_short.c; do
               rm -f bad_edg_struct.o bad_edg_struct.log
               if "$binary" bad_edg_struct.o --c11 "$source" >bad_edg_struct.log 2>&1; then
                 echo "Unsupported C struct source unexpectedly compiled: $source"
