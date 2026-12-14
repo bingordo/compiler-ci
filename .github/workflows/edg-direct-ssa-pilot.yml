@@ -55,7 +55,7 @@ jobs:
           # Compiler PR #1877 is merged; use production main for regression.
           # Compiler EH-0 PR #1893 is merged; production main has the D1 guard.
           # Original C++17 iostream probes merged in compiler #1899.
-          ref: a847434d5a1e0ff37c9ca3499f94ded0c6dd9347
+          ref: e63550deb6a412e7f06cb0ba64ced8af4216919e
           path: compiler
           ssh-key: ${{ secrets.CI_KEY }}
           persist-credentials: false
@@ -72,7 +72,7 @@ jobs:
         run: |
           test "$(git -C edgcpp rev-parse HEAD)" = "$EDG_SOURCE_SHA"
           compiler_sha="$(git -C compiler rev-parse HEAD)"
-          test "$compiler_sha" = "a847434d5a1e0ff37c9ca3499f94ded0c6dd9347"
+          test "$compiler_sha" = "e63550deb6a412e7f06cb0ba64ced8af4216919e"
           echo "$compiler_sha" | tee -a "$GITHUB_STEP_SUMMARY"
           if [[ "${{ github.event_name }}" != workflow_dispatch ]]; then
             # Keep scheduled/push validation on moving compiler/main while
@@ -1192,3 +1192,51 @@ jobs:
             fi
             test ! -e typeid_bad_fp.o
           )
+
+      - name: Diagnose EDG full-suite failures against switch-free control
+        if: ${{ failure() }}
+        working-directory: compiler
+        env:
+          EDGCPP_SOURCE_DIR: ${{ github.workspace }}/edgcpp
+          EDGCPP_COMPILE_COMMANDS: ${{ github.workspace }}/edgcpp/build/gcc-release/compile_commands.json
+          EDGCPP_LIB_DIR: ${{ github.workspace }}/edgcpp/build/gcc-release/lib
+          EDGCPP_EDG_REVISION: ${{ env.EDG_SOURCE_SHA }}
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          source "$GITHUB_WORKSPACE/edgcpp/build/gcc-release/environment.sh"
+          export EDG_BASE="$GITHUB_WORKSPACE/edgcpp/bases/docker/dev-env/gcc"
+          # Diagnostic only: the unchanged full gate above still fails the job.
+          # Repeat candidate tests serially to distinguish ordering sensitivity.
+          run_suite() {
+            local manifest="$1" label="$2"
+            shift 2
+            local rc=0
+            cargo test --manifest-path "$manifest" -- "$@" >"$RUNNER_TEMP/$label.log" 2>&1 || rc=$?
+            cat "$RUNNER_TEMP/$label.log"
+            grep -E 'test result: (ok|FAILED)[.]' "$RUNNER_TEMP/$label.log"
+            echo "$label exit=$rc" >>"$GITHUB_STEP_SUMMARY"
+            grep -E 'test .* FAILED$|test result: (ok|FAILED)[.]' "$RUNNER_TEMP/$label.log" >>"$GITHUB_STEP_SUMMARY"
+          }
+          run_suite tools/edg-driver/Cargo.toml candidate_serial --test-threads=1
+          # Control uses the exact main parent, same bridge pin and CLZ
+          # compatibility fix only; no switch implementation or test edits.
+          baseline="$RUNNER_TEMP/edg-switch-control"
+          git worktree add --detach "$baseline" "72cddbbdf38900adb7164c041cb3fd4a2f3373c7"
+          cp tools/edg-driver/Cargo.toml "$baseline/tools/edg-driver/Cargo.toml"
+          python3 - "$baseline/tools/edg-driver/src/lowering.rs" <<'PY'
+          from pathlib import Path
+          import sys
+          p = Path(sys.argv[1])
+          s = p.read_text()
+          old = "self.alloc(Op::IntUnary {\n                kind:compiler_ir::IntUnaryOp::Clz,bits:operand_bits,value,"
+          new = "self.alloc(Op::Builtin {\n                kind:compiler_ir::BuiltinId::Clz,bits:operand_bits,value,"
+          if old in s:
+              assert s.count(old) == 1
+              p.write_text(s.replace(old,new))
+          else:
+              assert new in s
+          PY
+          run_suite "$baseline/tools/edg-driver/Cargo.toml" control_serial --test-threads=1
+          run_suite "$baseline/tools/edg-driver/Cargo.toml" control_default
+          git worktree remove --force "$baseline"
