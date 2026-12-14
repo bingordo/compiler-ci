@@ -148,15 +148,31 @@ jobs:
           echo "Compiler source SHA: $source_sha; pinned Mini-C SHA: $frontend_sha" >> "$GITHUB_STEP_SUMMARY"
       - name: Use public Mini-C Git transport without changing the pin
         shell: bash
+        env:
+          EXPECTED_FRONTEND_SHA: ${{ steps.compiler.outputs.frontend_sha }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
           from pathlib import Path
+          import os
+          import tomllib
           manifest = Path("compiler/tools/mini-c-driver/Cargo.toml")
           text = manifest.read_text()
           old = "ssh://git@github.com/bingordo/mini-c.git"
-          assert text.count(old) == 2, "Mini-C dependency declarations changed"
-          manifest.write_text(text.replace(old, "https://github.com/bingordo/mini-c.git"))
+          new = "https://github.com/bingordo/mini-c.git"
+          expected = os.environ["EXPECTED_FRONTEND_SHA"]
+          def frontend_deps(source):
+              return {name: spec for name, spec in tomllib.loads(source)["dependencies"].items()
+                      if name.startswith("mini-c-")}
+          deps = frontend_deps(text)
+          assert {"mini-c-syntax", "mini-c-sema"} <= deps.keys()
+          assert all(spec.get("git") in (old, new) and spec.get("rev") == expected
+                     for spec in deps.values()), "Mini-C dependency pin or repository changed"
+          updated = text.replace(old, new)
+          assert frontend_deps(updated) == {
+              name: dict(spec, git=new) for name, spec in deps.items()
+          }, "Transport rewrite changed dependency semantics"
+          manifest.write_text(updated)
           PY
       - name: Reuse Rust build cache
         uses: Swatinem/rust-cache@v2
