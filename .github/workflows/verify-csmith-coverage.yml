@@ -1,6 +1,6 @@
 name: M10 Csmith unmodified C coverage probe
 
-# A bounded, source-hashed native differential campaign runs three times overnight Pacific.
+# Three bounded native differential slots prefer overnight Pacific; delayed deliveries remain valid.
 # An explicit nonzero native minimum prevents coverage-only false success.
 # Every scheduled run covers the next disjoint 16-seed UTC window; manual and
 # PR runs keep fixed replay seeds. Build the same exact compiler source
@@ -50,7 +50,7 @@ permissions:
   contents: read
 concurrency:
   group: csmith-m10-coverage
-  cancel-in-progress: true
+  cancel-in-progress: false
 jobs:
   harness-unit:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
@@ -114,15 +114,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - name: Enforce overnight admission for scheduled native campaign
-        if: github.event_name == 'schedule'
-        shell: bash
-        run: |
-          hour="$(TZ=America/Los_Angeles date +%H)"
-          if (( 10#$hour >= 5 )); then
-            echo '::error::Outside overnight campaign admission window'
-            exit 1
-          fi
       - name: Checkout exact compiler source tested by the harness
         uses: actions/checkout@v4
         with:
@@ -148,24 +139,40 @@ jobs:
           ')"
           [[ "$frontend_sha" =~ ^[0-9a-f]{40}$ ]]
           upstream_main="$(git -C compiler ls-remote origin refs/heads/main | cut -f1)"
-          [[ "$upstream_main" == "$source_sha" ]] || {
-            echo "::error::Compiler main advanced before build: selected=$source_sha latest=$upstream_main"
-            exit 1
-          }
+          [[ "$upstream_main" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$upstream_main" != "$source_sha" ]]; then
+            echo "::notice::Compiler main advanced; testing pinned revision $source_sha (latest $upstream_main)"
+          fi
           echo "source_sha=$source_sha" >> "$GITHUB_OUTPUT"
           echo "frontend_sha=$frontend_sha" >> "$GITHUB_OUTPUT"
           echo "Compiler source SHA: $source_sha; pinned Mini-C SHA: $frontend_sha" >> "$GITHUB_STEP_SUMMARY"
       - name: Use public Mini-C Git transport without changing the pin
         shell: bash
+        env:
+          EXPECTED_FRONTEND_SHA: ${{ steps.compiler.outputs.frontend_sha }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
           from pathlib import Path
+          import os
+          import tomllib
           manifest = Path("compiler/tools/mini-c-driver/Cargo.toml")
           text = manifest.read_text()
           old = "ssh://git@github.com/bingordo/mini-c.git"
-          assert text.count(old) == 2, "Mini-C dependency declarations changed"
-          manifest.write_text(text.replace(old, "https://github.com/bingordo/mini-c.git"))
+          new = "https://github.com/bingordo/mini-c.git"
+          expected = os.environ["EXPECTED_FRONTEND_SHA"]
+          def frontend_deps(source):
+              return {name: spec for name, spec in tomllib.loads(source)["dependencies"].items()
+                      if name.startswith("mini-c-")}
+          deps = frontend_deps(text)
+          assert {"mini-c-syntax", "mini-c-sema"} <= deps.keys()
+          assert all(spec.get("git") in (old, new) and spec.get("rev") == expected
+                     for spec in deps.values()), "Mini-C dependency pin or repository changed"
+          updated = text.replace(old, new)
+          assert frontend_deps(updated) == {
+              name: dict(spec, git=new) for name, spec in deps.items()
+          }, "Transport rewrite changed dependency semantics"
+          manifest.write_text(updated)
           PY
       - name: Reuse Rust build cache
         uses: Swatinem/rust-cache@v2
@@ -197,17 +204,16 @@ jobs:
           test -s "$header"
           echo "CSMITH_INCLUDE=$(dirname "$header")" >> "$GITHUB_ENV"
           echo "Csmith package $version" >> "$GITHUB_STEP_SUMMARY"
-      - name: Reconfirm current-main source before native comparisons
+      - name: Reconfirm pinned source before native comparisons
         shell: bash
         env:
           SOURCE_SHA: ${{ steps.compiler.outputs.source_sha }}
         run: |
           set -euo pipefail
           current="$(git -C compiler ls-remote origin refs/heads/main | cut -f1)"
-          [[ "$current" =~ ^[0-9a-f]{40}$ && "$current" == "$SOURCE_SHA" ]] || {
-            echo "::error::Compiler main advanced during Csmith preparation; built=$SOURCE_SHA latest=$current"
-            exit 1
-          }
+          [[ "$current" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(git -C compiler rev-parse HEAD)" == "$SOURCE_SHA" ]]
+          echo "Csmith pinned source: $SOURCE_SHA; main at execution: $current" >> "$GITHUB_STEP_SUMMARY"
       - name: Generate original Csmith translation units
         shell: bash
         env:
