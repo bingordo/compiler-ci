@@ -28,7 +28,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: bingordo/compiler
-          ref: c1241c6bb75d82c27e4e0336d59bb340039e8c93
+          ref: 06b08591d5fc911704ad88233da39de11ed73014
           path: compiler
           ssh-key: ${{ secrets.CI_KEY }}
           persist-credentials: false
@@ -37,7 +37,7 @@ jobs:
         working-directory: compiler
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "c1241c6bb75d82c27e4e0336d59bb340039e8c93"
+          test "$(git rev-parse HEAD)" = "06b08591d5fc911704ad88233da39de11ed73014"
           printf '%s\n' '[workspace]' 'resolver = "2"' 'members = ["crates/ir", "crates/ir-macros", "crates/opt", "crates/backend", "crates/backend-x86", "crates/backend-aarch64"]' >Cargo.toml
           mkdir -p "$RUNNER_TEMP/switch-preflight"
           { git rev-parse HEAD; lscpu; uname -a; rustc -Vv; gcc --version; clang --version; } >"$RUNNER_TEMP/switch-preflight/provenance.txt"
@@ -48,6 +48,7 @@ jobs:
           # This is a correctness/size preflight, not a controlled timing result.
           # Preserve raw observations, do not infer runtime speedups from hosted CI.
           out="$RUNNER_TEMP/switch-preflight"
+          export COMPILER_SWITCH_BENCH_EXPORT="$out/export"
           status=0
           for kind in generated dispatch; do
             if [[ "${{ matrix.target }}" == x86 ]]; then
@@ -58,6 +59,26 @@ jobs:
             cat "$out/$kind.log"
             grep -Eq 'test result: ok[.] 1 passed; 0 failed' "$out/$kind.log" || status=1
           done
+          python3 -m py_compile tools/switch_benchmark_hyperfine.py
+          python3 - "$out/export" <<'PY'
+          import pathlib, sys, subprocess
+          root = pathlib.Path(sys.argv[1])
+          for cohort in sorted(root.glob("*/*/*")):
+              receipts = {}
+              for variant in sorted(cohort.iterdir()):
+                  exe = variant / "bench"
+                  for seed in (0, 8, 19):
+                      for mode in (0, 1, 2):
+                          row = subprocess.check_output([str(exe), str(seed), str(mode), "256"], text=True).strip().split(",")
+                          assert len(row) == 7, (variant, row)
+                          assert row[2:5] == [str(seed), str(mode), "0"], row
+                          value = row[:5] + row[6:]
+                          key = seed, mode
+                          assert receipts.setdefault(key, value) == value, (variant, row)
+                  assert (variant / "switch.o").stat().st_size > 0
+              assert len(receipts) == 9 and len(list(cohort.iterdir())) >= 4, cohort
+          assert len(list(root.glob("*/*/*"))) == 4
+          PY
           exit "$status"
       - uses: actions/upload-artifact@v4
         if: always()
