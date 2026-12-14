@@ -28,7 +28,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: bingordo/compiler
-          ref: 06b08591d5fc911704ad88233da39de11ed73014
+          ref: 5e3220e37dcdcc8f0ee26151dbc15cfe2d3c63d3
           path: compiler
           ssh-key: ${{ secrets.CI_KEY }}
           persist-credentials: false
@@ -37,7 +37,7 @@ jobs:
         working-directory: compiler
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "06b08591d5fc911704ad88233da39de11ed73014"
+          test "$(git rev-parse HEAD)" = "5e3220e37dcdcc8f0ee26151dbc15cfe2d3c63d3"
           printf '%s\n' '[workspace]' 'resolver = "2"' 'members = ["crates/ir", "crates/ir-macros", "crates/opt", "crates/backend", "crates/backend-x86", "crates/backend-aarch64"]' >Cargo.toml
           mkdir -p "$RUNNER_TEMP/switch-preflight"
           { git rev-parse HEAD; lscpu; uname -a; rustc -Vv; gcc --version; clang --version; } >"$RUNNER_TEMP/switch-preflight/provenance.txt"
@@ -79,7 +79,28 @@ jobs:
               assert len(receipts) == 9 and len(list(cohort.iterdir())) >= 4, cohort
           assert len(list(root.glob("*/*/*"))) == 4
           PY
-          exit "$status"
+          test "$status" = 0
+          # Exercise the actual runner contract, not just Python syntax.
+          # This two-run smoke is plumbing validation, NOT timing evidence.
+          if ! command -v hyperfine >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y hyperfine
+          fi
+          core="$(python3 -c 'import os; print(min(os.sched_getaffinity(0)))')"
+          arch="${{ matrix.target }}"
+          candidate="optimized-baseline"
+          if [[ "$arch" == aarch64 ]]; then candidate="optimized-aarch64"; fi
+          python3 tools/switch_benchmark_hyperfine.py "$out/export/$arch/dispatch/32" "$out/hyperfine-smoke" --candidate "$candidate" --core "$core" --case 8 --mode 2 --repetitions 256 --runs 2
+          python3 - "$out/hyperfine-smoke" <<'PY'
+          import json, pathlib, sys
+          root=pathlib.Path(sys.argv[1])
+          p=json.loads((root/"provenance.json").read_text())
+          assert len(p["commands"])==2 and len(p["receipt"])==6
+          ab,ba=[json.loads((root/f"{name}.json").read_text())["results"] for name in ("ab","ba")]
+          assert len(ab)==len(ba)==2
+          assert [r["command"] for r in ab]==[r["command"] for r in reversed(ba)]
+          assert all(len(r["times"])==2 for r in ab+ba)
+          PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
