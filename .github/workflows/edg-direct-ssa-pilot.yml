@@ -55,7 +55,7 @@ jobs:
           # Compiler PR #1877 is merged; use production main for regression.
           # Compiler EH-0 PR #1893 is merged; production main has the D1 guard.
           # Original C++17 iostream probes merged in compiler #1899.
-          ref: ${{ inputs.source_ref || 'main' }}
+          ref: ed433c5878b3b97da2803463c8d5d4158a10bc92
           path: compiler
           ssh-key: ${{ secrets.CI_KEY }}
           persist-credentials: false
@@ -72,6 +72,7 @@ jobs:
         run: |
           test "$(git -C edgcpp rev-parse HEAD)" = "$EDG_SOURCE_SHA"
           compiler_sha="$(git -C compiler rev-parse HEAD)"
+          test "$compiler_sha" = "ed433c5878b3b97da2803463c8d5d4158a10bc92"
           echo "$compiler_sha" | tee -a "$GITHUB_STEP_SUMMARY"
           if [[ "${{ github.event_name }}" != workflow_dispatch ]]; then
             # Keep scheduled/push validation on moving compiler/main while
@@ -190,7 +191,7 @@ jobs:
           # Cargo otherwise resolves the private Mini-C Git dependency of
           # the unrelated driver even when testing compiler-ir alone.
           temp="$(mktemp -d)"
-          cp -a crates/ir "$temp/ir"
+          cp -a crates/ir crates/ir-macros "$temp/"
           cargo test --manifest-path "$temp/ir/Cargo.toml" sysv_gp_variadic_tests --lib
 
 
@@ -203,7 +204,26 @@ jobs:
           EDGCPP_EDG_REVISION: ${{ env.EDG_SOURCE_SHA }}
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
+          # Native tests call the callable frontend from the Cargo package directory.
+          source "$GITHUB_WORKSPACE/edgcpp/build/gcc-release/environment.sh"
+          export EDG_BASE="$GITHUB_WORKSPACE/edgcpp/bases/docker/dev-env/gcc"
+          test -s "$EDG_BASE/lib/predefined_macros.txt"
+          # Diagnostic-only baseline: same native archive and pinned Rust bridge,
+          # exact fork point. Never treat a failing baseline as a passing gate.
+          baseline="$(mktemp -d "$RUNNER_TEMP/edg-baseline.XXXXXX")"
+          rmdir "$baseline"
+          git worktree add --detach "$baseline" b3a146e912791d309bff5edfb74f5591c7ec1c9c
+          test "$(git -C "$baseline" rev-parse HEAD)" = b3a146e912791d309bff5edfb74f5591c7ec1c9c
+          export CARGO_TARGET_DIR="$PWD/tools/edg-driver/target"
+          baseline_status=0
+          cargo test --manifest-path "$baseline/tools/edg-driver/Cargo.toml" 2>&1 | tee "$RUNNER_TEMP/edg-baseline.log" || baseline_status=$?
+          echo "Exact EDG baseline exit: $baseline_status"
+          grep -E 'FAILED|test result:' "$RUNNER_TEMP/edg-baseline.log" || true
+          git worktree remove --force "$baseline"
+          # Keep the complete candidate test gate strict.
           cargo test --manifest-path tools/edg-driver/Cargo.toml
+          cargo test --manifest-path tools/edg-driver/Cargo.toml checked_edg_mixed_source_coordinates_survive_ir_roundtrip -- --nocapture 2>&1 | tee "$RUNNER_TEMP/edg-source-location.log"
+          grep -Eq 'test result: ok[.] [1-9][0-9]* passed; 0 failed' "$RUNNER_TEMP/edg-source-location.log"
           cargo test --manifest-path tools/edg-driver/Cargo.toml \
             lvalue_adjust_ -- --nocapture \
             2>&1 | tee "$RUNNER_TEMP/edg-semantic57-regression.log"
