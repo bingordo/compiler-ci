@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: bingordo/compiler
-          ref: main
+          ref: 22fc0de403df516611fdba93c33b3b8b61edeb80
           path: compiler
           ssh-key: ${{ secrets.CI_KEY }}
           persist-credentials: false
@@ -30,6 +30,45 @@ jobs:
           sha="$(git -C compiler rev-parse HEAD)"
           echo "COMPILER_SHA=$sha" | tee -a "$GITHUB_STEP_SUMMARY"
           timeout --signal=TERM --kill-after=10s 14m cargo build -p compiler --bin compiler --manifest-path compiler/Cargo.toml
+      - name: Verify public ticc entry point and CMake integration
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout --signal=TERM --kill-after=10s 14m cargo build -p compiler --bin ticc --manifest-path compiler/Cargo.toml
+          ticc="$PWD/compiler/target/debug/ticc"
+          legacy="$PWD/compiler/target/debug/compiler"
+          tc="$PWD/compiler/tools/cmake/typeid-gcc-adapter-toolchain.cmake"
+          "$ticc" --version | grep -F 'ticc (TypeId Compiler Collection)'
+          "$ticc" --help | grep -F 'Usage: ticc '
+          "$legacy" --gcc-driver --version | grep -F 'compiler-gcc experimental'
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          cd "$d"
+          cat > CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.20)
+          project(ticc_smoke C)
+          if(NOT CMAKE_C_COMPILER_ID STREQUAL "TypeId")
+            message(FATAL_ERROR "Expected TypeId compiler identity")
+          endif()
+          add_executable(probe hello.c)
+          EOF
+          printf '#define VALUE 42\n' > answer.h
+          printf '#include "answer.h"\nint main(void) { return VALUE != 42; }\n' > hello.c
+          "$ticc" -E -I. hello.c -o hello.i
+          test -s hello.i
+          "$ticc" -c -I. -MD -MF hello.d hello.c -o hello.o
+          grep -F answer.h hello.d
+          "$ticc" hello.o -o object-link
+          ./object-link
+          "$ticc" -I. hello.c -o source-link
+          ./source-link
+          for generator in Ninja "Unix Makefiles"; do
+            build="$d/build-$generator"
+            cmake -S "$d" -B "$build" -G "$generator" -DCMAKE_C_COMPILER="$ticc" -DCMAKE_TOOLCHAIN_FILE="$tc"
+            cmake --build "$build"
+            "$build/probe"
+          done
+          echo 'TICC_PUBLIC_ENTRY=PASS' >> "$GITHUB_STEP_SUMMARY"
       - name: Rust GCC planner regression tests
         shell: bash
         run: |
