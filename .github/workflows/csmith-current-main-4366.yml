@@ -1,0 +1,88 @@
+name: Revalidated Csmith and const bitfield PRs
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/csmith-current-main-4366.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  harness:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: cb69c726943563413eb25ce368217871ec9b4ffe
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - name: Exact classifier head and complete harness suite
+        run: |
+          test "$(git -C compiler rev-parse HEAD)" = cb69c726943563413eb25ce368217871ec9b4ffe
+          cd compiler/tools
+          python3 -m unittest -v test_csmith_probe
+          python3 -m py_compile csmith_probe.py
+  aggregate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: baseline
+            sha: 223bc6c6ff2bcbe8a9e3c266bc9daffd965f8dac
+          - name: candidate
+            sha: d869d3d43355ea94a825e894f71e3a43dcb088a5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: ${{ matrix.sha }}
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - name: Verify exact source and frontend
+        run: |
+          test "$(git -C compiler rev-parse HEAD)" = "${{ matrix.sha }}"
+          grep 'rev =' compiler/tools/mini-c-driver/Cargo.toml
+          sed -i 's|ssh://git@github.com/bingordo/mini-c.git|https://github.com/bingordo/mini-c.git|g' compiler/tools/mini-c-driver/Cargo.toml
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: compiler/tools/mini-c-driver -> target
+          key: minic-native-hexfloat
+      - name: Adapter and affected aggregate regression
+        run: cargo test --manifest-path compiler/tools/mini-c-driver/Cargo.toml --lib --test bitfield_integer_abi --test mixed_bitfield_storage --test integer_union_abi --test bitfield_pointer_abi --test aggregate_places --test aggregate_variadic_abi
+      - name: Build native driver
+        if: success() || failure()
+        run: cargo build --manifest-path compiler/tools/mini-c-driver/Cargo.toml --bin compiler-mini-c
+      - name: Regenerate pinned affected Csmith profiles and replay
+        if: success() || failure()
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -qq -y --no-install-recommends csmith libcsmith-dev gcc clang
+          header=$(dpkg -L libcsmith-dev | grep '/csmith.h$' | head -n1)
+          echo '17ec593c7be3c7e183613aea1c3e87f8465295be055a60b2e75011066b9dec57  '$(command -v csmith) | sha256sum -c -
+          compiler_sha=$(git -C compiler rev-parse HEAD)
+          frontend=$(PYTHONPATH=compiler/tools python3 -c 'from csmith_probe import pinned_frontend_revision; import sys; print(pinned_frontend_revision(open(sys.argv[1]).read()))' compiler/tools/mini-c-driver/Cargo.toml)
+          failure=0
+          for profile in restricted-bitfields restricted-unions unrestricted; do
+            minimum=16
+            base=1
+            count=16
+            extra=(--omit-unreferenced-static-bodies)
+            if [[ "$profile" == unrestricted ]]; then minimum=0; base=8; count=1; extra=(); fi
+            dir="$RUNNER_TEMP/current/$profile"
+            python3 compiler/tools/csmith_probe.py --generate --csmith csmith --profile "$profile" --seed-base "$base" --seed-count "$count" --cases-dir "$dir/cases"
+            python3 compiler/tools/csmith_probe.py --probe --cases-dir "$dir/cases" --artifacts-dir "$dir/results" --include-dir "$(dirname "$header")" --preprocess-c --driver "$PWD/compiler/tools/mini-c-driver/target/debug/compiler-mini-c" --compiler-sha "$compiler_sha" --frontend-sha "$frontend" --minimum-native "$minimum" --compile-timeout 30 --run-timeout 5 --max-wall-seconds 240 "${extra[@]}" || failure=1
+          done
+          exit "$failure"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: csmith-revalidated-${{ matrix.name }}
+          path: ${{ runner.temp }}/current
+          retention-days: 14
