@@ -73,7 +73,7 @@ jobs:
           # Include all driver crate dependencies and harness inputs.
           # Weekly epoch ensures broader coverage even if code is unchanged.
           week=$(( $(date -u +%s) / 604800 ))
-          fingerprint="$( { git -C compiler ls-tree -r HEAD -- Cargo.toml Cargo.lock rust-toolchain rust-toolchain.toml .cargo crates tools/mini-c-driver tools/csmith_probe.py; sha256sum harness/.github/workflows/wasm-real-jsmn-audit.yml; printf '%s\n' "$week"; } | sha256sum | cut -d' ' -f1)"
+          fingerprint="$( { git -C compiler ls-tree -r HEAD -- Cargo.toml Cargo.lock rust-toolchain rust-toolchain.toml .cargo crates tools/mini-c-driver tools/csmith_probe.py tools/wasm-coverage; sha256sum harness/.github/workflows/wasm-real-jsmn-audit.yml; printf '%s\n' "$week"; } | sha256sum | cut -d' ' -f1)"
           echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
           echo "week=$week" >> "$GITHUB_OUTPUT"
           echo "Compiler SHA $sha; Wasm input $fingerprint; week $week" >> "$GITHUB_STEP_SUMMARY"
@@ -416,6 +416,17 @@ jobs:
             seed_base=$(( 17 + 8 * (${{ steps.source.outputs.week }} % 1024) ))
             python3 compiler/tools/csmith_probe.py --generate --cases-dir csmith-wasm-audit/exploratory --seed-base "$seed_base" --seed-count 8 --profile restricted-observable
           fi
+          # Two seeds per orthogonal profile keep the exploratory budget
+          # bounded. The weekly epoch rotates seeds without modifying C.
+          # PRs changing this audit also exercise the initial cohort.
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            profile_seed=$(( 17 + 2 * (${{ steps.source.outputs.week }} % 1024) ))
+          else
+            profile_seed=1
+          fi
+          for profile in restricted-arrays restricted-pointers restricted-structs restricted-combined; do
+            python3 compiler/tools/csmith_probe.py --generate --cases-dir "csmith-wasm-audit/profiles/$profile" --seed-base "$profile_seed" --seed-count 2 --profile "$profile"
+          done
           export CSMITH_HOSTED_INCLUDE="$(dirname "$(dpkg -L libcsmith-dev | grep '/csmith[.]h$' | head -n1)")"
           test "$(git -C csmith-upstream rev-parse HEAD)" = 30dccd73b78652c4719f36572994778a5b233a4e
           export CSMITH_INCLUDE="$PWD/csmith-wasm-audit/runtime"
@@ -500,12 +511,12 @@ jobs:
             "csmith-wasm-audit/$cc-abi"
           done
           python3 - <<'PY'
-          import collections, hashlib, json, os, pathlib, re, subprocess, sys
+          import collections, hashlib, json, os, pathlib, re, subprocess, sys, time
           root=pathlib.Path.cwd()
           base=root/"csmith-wasm-audit"
           cases=base/"cases"
           sys.path.insert(0,str(root/"compiler/tools"))
-          from csmith_probe import validate_manifest, run
+          from csmith_probe import validate_manifest, profile_from_flags, run
           manifest=validate_manifest(cases,cases/"manifest.json")
           include=pathlib.Path(os.environ["CSMITH_INCLUDE"])
           assert (include/"csmith.h").is_file()
@@ -534,12 +545,14 @@ jobs:
           """
           baseline={1:"EF4B43C5",2:"FFFFFFFF",3:"4DEC77B0",4:"707FED22",
                     5:"00000000",6:"36B8CA0A",7:"81ECB463",8:"DEE683EC"}
-          def run_case(row,directory):
+          def run_case(row,directory,profile):
               rec={"seed":row["seed"],"source_sha256":row["source_sha256"],
+                   "profile":profile,"cohort":str(directory.relative_to(base)),
                    "baseline":directory==cases}
               source=directory/row["filename"]
-              work=base/str(row["seed"])
-              work.mkdir()
+              # The same seed under two profiles is a different program.
+              work=base/"results"/directory.relative_to(base)/str(row["seed"])
+              work.mkdir(parents=True)
               observations=[]
               def invoke(label,argv,seconds):
                   result=run([str(x) for x in argv],seconds)
@@ -605,20 +618,40 @@ jobs:
           explore=base/"exploratory"
           if explore.is_dir():
               corpora.append((explore,validate_manifest(explore,explore/"manifest.json")))
+          for directory in sorted((base/"profiles").iterdir()):
+              corpus=validate_manifest(directory,directory/"manifest.json")
+              assert profile_from_flags(corpus["generator_flags"])==directory.name
+              corpora.append((directory,corpus))
+          started=time.monotonic()
           for directory,corpus in corpora:
+              profile=profile_from_flags(corpus["generator_flags"])
               for row in corpus["cases"]:
-                  record=run_case(row,directory)
+                  case_started=time.monotonic()
+                  record=run_case(row,directory,profile)
+                  record["seconds"]=round(time.monotonic()-case_started,3)
                   records.append(record)
                   print("WASM_CSMITH",json.dumps(record),flush=True)
           counts=dict(collections.Counter(r["classification"] for r in records))
+          by_profile={}
+          for record in records:
+              by_profile.setdefault(record["profile"],collections.Counter())[record["classification"]]+=1
+          profile_counts={p:dict(c) for p,c in sorted(by_profile.items())}
+          assert all(sum(profile_counts[p].values())==2 for p in
+                     ("restricted-arrays","restricted-pointers","restricted-structs","restricted-combined"))
           summary={"compiler_sha":subprocess.check_output(["git","-C","compiler","rev-parse","HEAD"],text=True).strip(),
-                   "profile":"restricted-observable","runtime":"integer-only adapter; upstream NO_LONGLONG CRC32",
+                   "profiles":profile_counts,"elapsed_seconds":round(time.monotonic()-started,3),
+                   "runtime":"integer-only adapter; upstream NO_LONGLONG CRC32",
                    "reference_abi":"C99 ILP32 (-m32) GCC and Clang, hosted and freestanding adapter",
                    "runtime_header_sha256":headers,"counts":counts,"records":records,
                    "distinct_reference_checksums":len({r["reference_checksum"] for r in records if "reference_checksum" in r}),
-                   "status":"DIFFERENTIAL_PASS" if counts.get("passed",0) and not any(counts.get(k,0) for k in ("wrong-code","runtime-failure","compiler-failure")) else "COVERAGE_ONLY_OR_FAILURE"}
+                   "status":"DIFFERENTIAL_PASS" if counts.get("passed",0)==len(records) else "COVERAGE_ONLY_OR_FAILURE"}
           print("WASM_CSMITH_SUMMARY",json.dumps(summary),flush=True)
           (base/"summary.json").write_text(json.dumps(summary,indent=2)+"\n")
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as log:
+              log.write("\n### Csmith differential coverage\n\n")
+              log.write(f"Case execution: {summary['elapsed_seconds']} s\n\n")
+              for profile, outcomes in profile_counts.items():
+                  log.write(f"- {profile}: {json.dumps(outcomes,sort_keys=True)}\n")
           if sum(r["baseline"] and r["classification"]=="passed" for r in records)!=len(baseline):
               raise SystemExit("Previously accepted Csmith baseline regressed")
           if any(counts.get(k,0) for k in ("wrong-code","runtime-failure","compiler-failure")):
