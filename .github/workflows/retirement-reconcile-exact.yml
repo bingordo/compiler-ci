@@ -1,4 +1,4 @@
-name: Exact canonical retirement reconciliation
+name: Validate canonical retirement integration
 on:
   push:
     branches: [ci/retirement-reconcile-9f6161af]
@@ -6,13 +6,22 @@ on:
 permissions:
   contents: read
 jobs:
-  reconciliation:
+  integration:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
+    env:
+      REPORT: ${{ runner.temp }}/retirement-candidate
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
       - uses: actions/checkout@v4
         with:
           path: ci
+          persist-credentials: false
+      - uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.CI_KEY }}
       - uses: actions/checkout@v4
         with:
           repository: bingordo/compiler
@@ -20,42 +29,50 @@ jobs:
           fetch-depth: 0
           ssh-key: ${{ secrets.CI_KEY }}
           path: compiler
-      - name: Collect native conflicts and format Rust stage copies for comparison
+      - name: Apply reviewed resolutions to the pinned native merge
         working-directory: compiler
-        env:
-          REPORT: ${{ runner.temp }}/retirement-report
         run: |
           set -euo pipefail
+          mkdir -p "$REPORT"
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git fetch origin ir/legacy-removal-main-reconcile
           test "$(git rev-parse HEAD)" = "9f6161af9ba5ace5e9525e242983202e4fcd177e"
-          git -c core.hooksPath=/dev/null -c rerere.enabled=false merge --no-commit --no-ff f41d520e4c21ae9abcc2fa0d26a382b9432c30be || test -n "$(git ls-files -u)"
-          mkdir -p "$REPORT"
-          git ls-files -s > "$REPORT/index.txt"
-          git ls-files -u > "$REPORT/unmerged.txt"
-          git diff --cc > "$REPORT/conflicts.diff"
-          git diff --cached --full-index --binary HEAD > "$REPORT/staged.patch"
-          git status --porcelain=v1
-          while read -r _ blob stage file; do
-            raw="$REPORT/stages/$stage/$file"
-            formatted="$REPORT/formatted/$stage/$file"
-            mkdir -p "$(dirname "$raw")" "$(dirname "$formatted")"
-            git cat-file blob "$blob" > "$raw"
-            if [[ "$file" == *.rs ]]; then
-              cp "$raw" "$formatted"
-              rustfmt --edition 2021 --config skip_children=true "$formatted" || cp "$raw" "$formatted"
-            fi
-          done < "$REPORT/unmerged.txt"
-          # Retain clean auto-merged Rust sources for a later candidate tree.
+          git -c core.hooksPath=/dev/null -c rerere.enabled=false merge --no-commit --no-ff f41d520e4c21ae9abcc2fa0d26a382b9432c30be || test "$(git rev-parse MERGE_HEAD)" = "f41d520e4c21ae9abcc2fa0d26a382b9432c30be"
+          git ls-files -u > "$REPORT/original-conflicts.txt"
+          python3 - ../ci/ci/retirement-reconcile < ../ci/ci/retirement-reconcile/apply.py
+          git diff --cached --check
+          git write-tree | tee "$REPORT/tree.txt"
+          git diff --cached --raw --no-abbrev HEAD > "$REPORT/changes.txt"
+          git ls-files --stage > "$REPORT/index.txt"
+          git grep -n -E 'Op::(LoadI32|LoadI64|LoadPtr64|LoadPointer|StoreI32|StoreI64|StorePtr64|StorePointer|CallI32|CallI64|CallPtr64|CallPointer|CallVoid)\b' -- '*.rs' > "$REPORT/retired-ops.txt" || test "$?" = 1
           while IFS= read -r file; do
-            if [[ "$file" == *.rs && -z "$(git ls-files -u -- "$file")" && -f "$file" ]]; then
-              mkdir -p "$REPORT/staged/$(dirname "$file")"
-              git show ":$file" > "$REPORT/staged/$file"
-            fi
-          done < <(git diff --cached --name-only --diff-filter=AM HEAD)
+            mkdir -p "$REPORT/sources/$(dirname "$file")"
+            cp "$file" "$REPORT/sources/$file"
+          done < <(cut -d: -f1 "$REPORT/retired-ops.txt" | sort -u)
+          cat "$REPORT/retired-ops.txt"
+          git diff --cached --stat
+          printf '%s\n' "$(git rev-parse HEAD)" "$(git rev-parse MERGE_HEAD)" > "$REPORT/parents.txt"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: retirement-reconciliation
-          path: ${{ runner.temp }}/retirement-report
+          name: canonical-retirement-tree-and-census
+          path: ${{ env.REPORT }}
+      - name: Check entire workspace
+        working-directory: compiler
+        run: |
+          set -euo pipefail
+          bash tools/configure_github_ssh_host.sh
+          cargo check --workspace --all-targets --keep-going 2>&1 | tee "$REPORT/compile.log"
+      - name: Run focused IR and optimizer tests
+        working-directory: compiler
+        run: |
+          set -euo pipefail
+          cargo test -p compiler-ir --no-fail-fast
+          cargo test -p compiler-opt --no-fail-fast --test typed_cfg_validation --test ir_fixture_directives --test typed_native_parity --test typeid_native_memory_call --test typed_core_inline_integration
+          cargo test -p compiler-opt --lib ctfe_core::changed_caller_tests
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: canonical-retirement-compile-log
+          path: ${{ env.REPORT }}/compile.log
