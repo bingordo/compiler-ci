@@ -1,0 +1,61 @@
+name: Exact canonical retirement reconciliation
+on:
+  push:
+    branches: [ci/retirement-reconcile-9f6161af]
+    paths: ['.github/workflows/retirement-reconcile-exact.yml', 'ci/retirement-reconcile/**']
+permissions:
+  contents: read
+jobs:
+  reconciliation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: ci
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: 9f6161af9ba5ace5e9525e242983202e4fcd177e
+          fetch-depth: 0
+          ssh-key: ${{ secrets.CI_KEY }}
+          path: compiler
+      - name: Collect native conflicts and format Rust stage copies for comparison
+        working-directory: compiler
+        env:
+          REPORT: ${{ runner.temp }}/retirement-report
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git fetch origin ir/legacy-removal-main-reconcile
+          test "$(git rev-parse HEAD)" = "9f6161af9ba5ace5e9525e242983202e4fcd177e"
+          git -c core.hooksPath=/dev/null -c rerere.enabled=false merge --no-commit --no-ff f41d520e4c21ae9abcc2fa0d26a382b9432c30be || test -n "$(git ls-files -u)"
+          mkdir -p "$REPORT"
+          git ls-files -s > "$REPORT/index.txt"
+          git ls-files -u > "$REPORT/unmerged.txt"
+          git diff --cc > "$REPORT/conflicts.diff"
+          git diff --cached --full-index --binary HEAD > "$REPORT/staged.patch"
+          git status --porcelain=v1
+          while read -r _ blob stage file; do
+            raw="$REPORT/stages/$stage/$file"
+            formatted="$REPORT/formatted/$stage/$file"
+            mkdir -p "$(dirname "$raw")" "$(dirname "$formatted")"
+            git cat-file blob "$blob" > "$raw"
+            if [[ "$file" == *.rs ]]; then
+              cp "$raw" "$formatted"
+              rustfmt --edition 2021 --config skip_children=true "$formatted" || cp "$raw" "$formatted"
+            fi
+          done < "$REPORT/unmerged.txt"
+          # Retain clean auto-merged Rust sources for a later candidate tree.
+          while IFS= read -r file; do
+            if [[ "$file" == *.rs && -z "$(git ls-files -u -- "$file")" && -f "$file" ]]; then
+              mkdir -p "$REPORT/staged/$(dirname "$file")"
+              git show ":$file" > "$REPORT/staged/$file"
+            fi
+          done < <(git diff --cached --name-only --diff-filter=AM HEAD)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: retirement-reconciliation
+          path: ${{ runner.temp }}/retirement-report
