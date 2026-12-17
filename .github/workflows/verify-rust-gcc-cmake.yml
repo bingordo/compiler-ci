@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: bingordo/compiler
-          ref: main
+          ref: 86656b1f7f722857bd34970a8d34720d1810051b
           path: compiler
           ssh-key: ${{ secrets.CI_KEY }}
           persist-credentials: false
@@ -30,18 +30,67 @@ jobs:
           sha="$(git -C compiler rev-parse HEAD)"
           echo "COMPILER_SHA=$sha" | tee -a "$GITHUB_STEP_SUMMARY"
           timeout --signal=TERM --kill-after=10s 14m cargo build -p compiler --bin compiler --manifest-path compiler/Cargo.toml
+      - name: Verify public ticc entry point and CMake integration
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout --signal=TERM --kill-after=10s 14m cargo build -p compiler --bin ticc --manifest-path compiler/Cargo.toml
+          ticc="$PWD/compiler/target/debug/ticc"
+          legacy="$PWD/compiler/target/debug/compiler"
+          tc="$PWD/compiler/tools/cmake/typeid-gcc-adapter-toolchain.cmake"
+          "$ticc" --version | grep -F 'ticc (TypeId Compiler Collection)'
+          "$ticc" --help | grep -F 'Usage: ticc '
+          "$legacy" --gcc-driver --version | grep -F 'compiler-gcc experimental'
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          cd "$d"
+          cat > CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.20)
+          project(ticc_smoke C)
+          if(NOT CMAKE_C_COMPILER_ID STREQUAL "TypeId")
+            message(FATAL_ERROR "Expected TypeId compiler identity")
+          endif()
+          add_executable(probe hello.c)
+          EOF
+          printf '#define VALUE 42\n' > answer.h
+          printf '#include "answer.h"\nint main(void) { return VALUE != 42; }\n' > hello.c
+          "$ticc" -E -I. hello.c -o hello.i
+          test -s hello.i
+          "$ticc" -c -I. -MD -MF hello.d hello.c -o hello.o
+          grep -F answer.h hello.d
+          "$ticc" hello.o -o object-link
+          ./object-link
+          "$ticc" -I. hello.c -o source-link
+          ./source-link
+          # Explicit language overrides suffix inference throughout the same driver.
+          cp hello.c forced.cpp
+          "$ticc" -E -xc -I. forced.cpp -o forced.i
+          test -s forced.i
+          "$ticc" -xc -I. forced.cpp -o forced-c
+          ./forced-c
+          "$ticc" -c -xc -I. forced.cpp -xnone hello.c
+          test -s forced.o && test -s hello.o
+          cp hello.c preflight.c
+          if "$ticc" -c preflight.c forced.cpp 2>cpp-error; then
+            echo 'C++ was unexpectedly accepted without EDG' >&2
+            exit 1
+          fi
+          grep -F 'C++ frontend (EDG) is unavailable' cpp-error
+          test ! -e preflight.o
+          echo 'TICC_SOURCE_LANGUAGE=PASS' >> "$GITHUB_STEP_SUMMARY"
+          for generator in Ninja "Unix Makefiles"; do
+            build="$d/build-$generator"
+            cmake -S "$d" -B "$build" -G "$generator" -DCMAKE_C_COMPILER="$ticc" -DCMAKE_TOOLCHAIN_FILE="$tc"
+            cmake --build "$build"
+            "$build/probe"
+          done
+          echo 'TICC_PUBLIC_ENTRY=PASS' >> "$GITHUB_STEP_SUMMARY"
       - name: Rust GCC planner regression tests
         shell: bash
         run: |
           set -euo pipefail
-          # Exercise the isolated GCC planner without rebuilding unrelated driver tests.
-          d="$(mktemp -d)"
-          trap 'rm -rf "$d"' EXIT
-          root="$PWD/compiler"
-          printf '#[path="%s/crates/driver/src/gcc_driver.rs"]\nmod gcc_driver;\n#[path="%s/crates/driver/tests/unit/gcc_driver_cases.rs"]\nmod gcc_driver_cases;\n' \
-            "$root" "$root" > "$d/harness.rs"
-          rustc --edition=2021 --test "$d/harness.rs" -o "$d/gcc_planner_tests"
-          "$d/gcc_planner_tests" --nocapture
+          # Use Cargo's real dependency graph; the planner now shares C warning parsing.
+          timeout --signal=TERM --kill-after=10s 8m cargo test -p compiler --bin compiler --manifest-path compiler/Cargo.toml gcc_driver_cases:: -- --nocapture
       - name: Native Rust GCC vs Python adapter and original CLI
         shell: bash
         run: |
@@ -70,7 +119,9 @@ jobs:
           test -s native.o
           gcc native.o helper.o -o original-cli
           ./original-cli
-          for rejected in '-O2' '-std=c17' '-Werror'; do
+          "$compiler" --gcc-driver -c hello.c -Werror -o warning-clean.o
+          test -s warning-clean.o
+          for rejected in '-O2' '-std=c17'; do
             if "$compiler" --gcc-driver -c hello.c "$rejected" -o invalid.o; then
               echo "Rust GCC mode unexpectedly accepted $rejected" >&2
               exit 1
@@ -180,7 +231,9 @@ jobs:
             exit 1
           fi
           test ! -e object-only
-          for opt in -shared -Werror; do
+          "$compiler" --gcc-driver -Iinclude main.c helper.c ext.o -Werror -o warning-clean-link
+          ./warning-clean-link
+          for opt in -shared; do
             if "$compiler" --gcc-driver -Iinclude main.c helper.c ext.o "$opt" -o rejected; then
               echo "unexpectedly accepted unsupported link flag $opt" >&2
               exit 1
