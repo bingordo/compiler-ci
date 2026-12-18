@@ -45,16 +45,23 @@ jobs:
           test "$(git -C mrs rev-parse HEAD)" = 1346b16d47619400448f3cb6d4f22d62d3b76848
           echo "ef75f3ec02df1b9b9c0612f4ea259d6710ac3de686b097d8f9c83d1d97aa800a  mrs/Instructions.json" | sha256sum -c -
       - name: Reproduce 356 complete-word witnesses against LLVM and GNU
+        id: oracle
         run: |
-          set -euo pipefail
+          set -uo pipefail
           python3 compiler/tools/aarch64_mrs_catalog.py \
             --instructions mrs/Instructions.json \
             --expect-sha256 ef75f3ec02df1b9b9c0612f4ea259d6710ac3de686b097d8f9c83d1d97aa800a \
             --out /tmp/aarch64-mrs-catalog.json
+          rc=0
           python3 compiler/tools/aarch64_a31_encoding_oracle.py \
             --catalog /tmp/aarch64-mrs-catalog.json \
             --gnu-as aarch64-linux-gnu-as --matrix \
-            --out /tmp/aarch64-a31-matrix.json
+            --out /tmp/aarch64-a31-matrix.json 2>&1 | tee /tmp/oracle-run.log || rc=$?
+          if [[ "$rc" -ne 0 ]]; then
+            echo "ORACLE_FAILED=$rc" >> "$GITHUB_OUTPUT"
+            tail -c 4000 /tmp/oracle-run.log > /tmp/oracle-tail.txt
+            exit "$rc"
+          fi
           python3 compiler/tools/aarch64_a31_encoding_oracle.py \
             --catalog /tmp/aarch64-mrs-catalog.json \
             --gnu-as aarch64-linux-gnu-as --matrix \
@@ -78,3 +85,16 @@ jobs:
           name: aarch64-a31-m4-matrix-witnesses
           path: /tmp/aarch64-a31-matrix.json
           retention-days: 14
+      - name: Report oracle failure on the tracking PR
+        if: failure() && steps.oracle.outputs.ORACLE_FAILED != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          {
+            echo "A3.1.M4 dual-assembler oracle failed at compiler 3f33b51b28d8a5b0a852b912e6d3de9fde1dbf47. Oracle output tail:"
+            echo '```'
+            cat /tmp/oracle-tail.txt
+            echo '```'
+          } > /tmp/pr-comment.md
+          gh pr comment 3014 --repo bingordo/compiler-ci --body-file /tmp/pr-comment.md || true
