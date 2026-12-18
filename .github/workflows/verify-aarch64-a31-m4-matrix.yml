@@ -5,6 +5,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  statuses: write
 concurrency:
   group: aarch64-a31-m4-matrix-verification
   cancel-in-progress: true
@@ -14,6 +15,7 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Check out pinned compiler source
+        id: checkout
         uses: actions/checkout@v4
         with:
           repository: bingordo/compiler
@@ -22,79 +24,112 @@ jobs:
           ssh-key: ${{ secrets.CI_KEY }}
           persist-credentials: false
       - name: Run unit tests without Rust workspace
+        id: units
         run: |
-          set -euo pipefail
-          test "$(git -C compiler rev-parse HEAD)" = 3f33b51b28d8a5b0a852b912e6d3de9fde1dbf47
-          python3 -m py_compile compiler/tools/aarch64_mrs_catalog.py compiler/tools/aarch64_a31_encoding_oracle.py compiler/tools/aarch64_a31_operand_matrix.py
-          python3 -m unittest discover -s compiler/tools -p 'test_aarch64_a31_operand_matrix.py' -v
-          python3 -m unittest discover -s compiler/tools -p 'test_aarch64_a31_encoding_oracle.py' -v
-          python3 -m unittest discover -s compiler/tools -p 'test_aarch64_mrs_catalog.py' -v
+          set -uo pipefail
+          {
+            test "$(git -C compiler rev-parse HEAD)" = 3f33b51b28d8a5b0a852b912e6d3de9fde1dbf47
+            python3 -m py_compile compiler/tools/aarch64_mrs_catalog.py compiler/tools/aarch64_a31_encoding_oracle.py compiler/tools/aarch64_a31_operand_matrix.py
+            python3 -m unittest discover -s compiler/tools -p 'test_aarch64_a31_operand_matrix.py' -v
+            python3 -m unittest discover -s compiler/tools -p 'test_aarch64_a31_encoding_oracle.py' -v
+            python3 -m unittest discover -s compiler/tools -p 'test_aarch64_mrs_catalog.py' -v
+          } 2>&1 | tee /tmp/units.log
+          exit "${PIPESTATUS[0]}"
       - name: Install independent GNU AArch64 assembler
+        id: gnu
         run: |
-          set -euo pipefail
-          clang --version | head -1
-          if ! command -v aarch64-linux-gnu-as; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq binutils-aarch64-linux-gnu
-          fi
-          aarch64-linux-gnu-as --version | head -1
+          set -uo pipefail
+          {
+            clang --version | head -1
+            if ! command -v aarch64-linux-gnu-as; then
+              sudo apt-get update -qq
+              sudo apt-get install -y -qq binutils-aarch64-linux-gnu
+            fi
+            aarch64-linux-gnu-as --version | head -1
+          } 2>&1 | tee /tmp/gnu.log
+          exit "${PIPESTATUS[0]}"
       - name: Fetch and verify immutable Arm source
+        id: mrs
         run: |
-          set -euo pipefail
-          git clone --quiet --depth 1 --filter=blob:none https://kernel.googlesource.com/pub/scm/linux/kernel/git/maz/AARCHMRS mrs
-          test "$(git -C mrs rev-parse HEAD)" = 1346b16d47619400448f3cb6d4f22d62d3b76848
-          echo "ef75f3ec02df1b9b9c0612f4ea259d6710ac3de686b097d8f9c83d1d97aa800a  mrs/Instructions.json" | sha256sum -c -
+          set -uo pipefail
+          {
+            git clone --quiet --depth 1 --filter=blob:none https://kernel.googlesource.com/pub/scm/linux/kernel/git/maz/AARCHMRS mrs
+            test "$(git -C mrs rev-parse HEAD)" = 1346b16d47619400448f3cb6d4f22d62d3b76848
+            echo "ef75f3ec02df1b9b9c0612f4ea259d6710ac3de686b097d8f9c83d1d97aa800a  mrs/Instructions.json" | sha256sum -c -
+          } 2>&1 | tee /tmp/mrs.log
+          exit "${PIPESTATUS[0]}"
       - name: Reproduce 356 complete-word witnesses against LLVM and GNU
         id: oracle
         run: |
           set -uo pipefail
-          python3 compiler/tools/aarch64_mrs_catalog.py \
-            --instructions mrs/Instructions.json \
-            --expect-sha256 ef75f3ec02df1b9b9c0612f4ea259d6710ac3de686b097d8f9c83d1d97aa800a \
-            --out /tmp/aarch64-mrs-catalog.json
-          rc=0
-          python3 compiler/tools/aarch64_a31_encoding_oracle.py \
-            --catalog /tmp/aarch64-mrs-catalog.json \
-            --gnu-as aarch64-linux-gnu-as --matrix \
-            --out /tmp/aarch64-a31-matrix.json 2>&1 | tee /tmp/oracle-run.log || rc=$?
-          if [[ "$rc" -ne 0 ]]; then
-            echo "ORACLE_FAILED=$rc" >> "$GITHUB_OUTPUT"
-            tail -c 4000 /tmp/oracle-run.log > /tmp/oracle-tail.txt
-            exit "$rc"
-          fi
-          python3 compiler/tools/aarch64_a31_encoding_oracle.py \
-            --catalog /tmp/aarch64-mrs-catalog.json \
-            --gnu-as aarch64-linux-gnu-as --matrix \
-            --out /tmp/aarch64-a31-matrix.json --check
-          python3 - <<'PY'
-          import json
-          from pathlib import Path
-          d=json.loads(Path('/tmp/aarch64-a31-matrix.json').read_text())
-          assert (d['cases_verified'],d['baseline_cases'],d['matrix_cases']) == (356,26,330)
-          assert d['independent_assemblers'] == ['llvm-clang','gnu-binutils']
-          assert d['selection_eligible'] is False
-          assert all(w['selection_eligible'] is False and w['asl_semantics_verified'] is False
-                     and w['operand_legality_verified'] is False and len(w['source_record_sha256'])==64
-                     for w in d['witnesses'])
-          print('A3.1_M4_MATRIX_PASS: 356 full-word witnesses, 0 generated rules')
-          PY
+          {
+            python3 compiler/tools/aarch64_mrs_catalog.py \
+              --instructions mrs/Instructions.json \
+              --expect-sha256 ef75f3ec02df1b9b9c0612f4ea259d6710ac3de686b097d8f9c83d1d97aa800a \
+              --out /tmp/aarch64-mrs-catalog.json
+            python3 compiler/tools/aarch64_a31_encoding_oracle.py \
+              --catalog /tmp/aarch64-mrs-catalog.json \
+              --gnu-as aarch64-linux-gnu-as --matrix \
+              --out /tmp/aarch64-a31-matrix.json
+            python3 compiler/tools/aarch64_a31_encoding_oracle.py \
+              --catalog /tmp/aarch64-mrs-catalog.json \
+              --gnu-as aarch64-linux-gnu-as --matrix \
+              --out /tmp/aarch64-a31-matrix.json --check
+            python3 - <<'PY'
+            import json
+            from pathlib import Path
+            d = json.loads(Path("/tmp/aarch64-a31-matrix.json").read_text())
+            assert (d["cases_verified"], d["baseline_cases"], d["matrix_cases"]) == (356, 26, 330)
+            assert d["independent_assemblers"] == ["llvm-clang", "gnu-binutils"]
+            assert d["selection_eligible"] is False
+            assert all(
+                w["selection_eligible"] is False
+                and w["asl_semantics_verified"] is False
+                and w["operand_legality_verified"] is False
+                and len(w["source_record_sha256"]) == 64
+                for w in d["witnesses"]
+            )
+            print("A3.1_M4_MATRIX_PASS: 356 full-word witnesses, 0 generated rules")
+            PY
+          } 2>&1 | tee /tmp/oracle.log
+          exit "${PIPESTATUS[0]}"
       - name: Save independent test evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: aarch64-a31-m4-matrix-witnesses
-          path: /tmp/aarch64-a31-matrix.json
+          name: aarch64-a31-m4-matrix-logs
+          path: |
+            /tmp/aarch64-a31-matrix.json
+            /tmp/units.log
+            /tmp/gnu.log
+            /tmp/mrs.log
+            /tmp/oracle.log
           retention-days: 14
-      - name: Report oracle failure on the tracking PR
-        if: failure() && steps.oracle.outputs.ORACLE_FAILED != ''
+          if-no-files-found: ignore
+      - name: Publish step-level result as a commit status
+        if: always()
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          {
-            echo "A3.1.M4 dual-assembler oracle failed at compiler 3f33b51b28d8a5b0a852b912e6d3de9fde1dbf47. Oracle output tail:"
-            echo '```'
-            cat /tmp/oracle-tail.txt
-            echo '```'
-          } > /tmp/pr-comment.md
-          gh pr comment 3014 --repo bingordo/compiler-ci --body-file /tmp/pr-comment.md || true
+          state="success"
+          desc=""
+          for s in checkout units gnu mrs oracle; do
+            if [[ "${{ steps.$s.outcome }}" == "failure" ]]; then
+              state="failure"
+              case "$s" in
+                units) desc="units: $(grep -m1 -E 'FAIL|Error' /tmp/units.log | head -c 90)";;
+                gnu) desc="gnu-as install: $(grep -m1 -iE 'err|fail|unable' /tmp/gnu.log | head -c 90)";;
+                mrs) desc="arm source fetch: $(grep -m1 -iE 'err|fail|fatal|SHA' /tmp/mrs.log | head -c 90)";;
+                oracle) desc="oracle: $(grep -m1 -E 'OracleError|AssertionError|Error' /tmp/oracle.log | head -c 90)";;
+                checkout) desc="checkout of compiler 3f33b51 failed";;
+              esac
+              break
+            fi
+          done
+          if [[ "$state" == "success" ]]; then desc="A3.1.M4 matrix PASS: 356 witnesses verified (LLVM+GNU)"; fi
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" \
+            -f state="$state" -f context="a31-m4-matrix" \
+            -f description="$desc" -f target_url="$run_url" || true
+          if [[ "$state" == "failure" ]]; then exit 1; fi
