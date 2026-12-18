@@ -5,6 +5,10 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  pull-requests: write
+concurrency:
+  group: ci-only-3108-forced-sweep
+  cancel-in-progress: true
 jobs:
   forced-sweep:
     runs-on: ubuntu-24.04
@@ -180,3 +184,77 @@ jobs:
           path: ${{ runner.temp }}/gcc-forced-sweep/gcc-struct-layout/
           if-no-files-found: ignore
           retention-days: 14
+      - name: Post sweep digest as PR comment
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          if [[ ! -s "$RUNNER_TEMP/gcc-forced-sweep/report.json" ]]; then
+            echo "No report.json retained; run failed before the corpus executed."
+            exit 0
+          fi
+          python3 - "$RUNNER_TEMP/gcc-forced-sweep/report.json" > "$RUNNER_TEMP/sweep-digest.md" <<'PY'
+          import json, sys
+          from collections import Counter
+          report = json.load(open(sys.argv[1]))
+          records = report.get("records", [])
+          planned = report.get("planned_records")
+          lines = ["### Forced full gcc.dg/compat sweep digest",
+                   "",
+                   "- compiler sha: `%s`" % report.get("compiler_sha"),
+                   "- GCC revision: `%s` (%s)" % (report.get("gcc_revision"), report.get("gcc_reference_version")),
+                   "- records: %s/%s planned" % (len(records), planned),
+                   "",
+                   "**Status counts**",
+                   ""]
+          for status, n in sorted(Counter(r.get("status") for r in records).items()):
+              lines.append("- %s: %s" % (status, n))
+          frontends = sorted({n for r in records for n in r.get("frontends", {})})
+          for name in frontends:
+              builds, directions = Counter(), Counter()
+              for r in records:
+                  e = r.get("frontends", {}).get(name, {})
+                  for b in e.get("builds", {}).values():
+                      builds[b.get("status")] += 1
+                  for d in e.get("directions", {}).values():
+                      directions[d.get("status")] += 1
+              btxt = ", ".join("%s=%s" % (k, v) for k, v in sorted(builds.items()) if k)
+              dtxt = ", ".join("%s=%s" % (k, v) for k, v in sorted(directions.items()) if k)
+              lines += ["", "**%s builds**: %s" % (name, btxt),
+                        "**%s directions**: %s" % (name, dtxt)]
+          def opt(r):
+              for f in r.get("gcc_flags", []):
+                  if f in ("-O0", "-O2"):
+                      return f
+              return "?"
+          fatal = []
+          for r in records:
+              status = r.get("status")
+              if status not in ("UNSUPPORTED", "REFERENCE_PASS"):
+                  fatal.append("%s `%s`: %s" % (opt(r), r["case"], status))
+                  continue
+              for name in frontends:
+                  e = r.get("frontends", {}).get(name, {})
+                  bad_b = ["%s=%s" % (k, v.get("status")) for k, v in e.get("builds", {}).items()
+                           if v.get("status") not in (None, "PASS", "COMPILE_REJECTED")]
+                  bad_d = ["%s=%s" % (k, v.get("status")) for k, v in e.get("directions", {}).items()
+                           if v.get("status") not in (None, "PASS", "NOT_ADMITTED")]
+                  if bad_b or bad_d:
+                      fatal.append("%s `%s` [%s]: %s" % (opt(r), r["case"], name, " ".join(bad_b + bad_d)))
+          unique = sorted(set(fatal))
+          lines += ["", "**Non-tolerated results (reference failures, backend crashes, link failures, ABI mismatches): %s**" % len(unique), ""]
+          lines.extend("- %s" % f for f in unique[:300])
+          if len(unique) > 300:
+              lines.append("- ... and %s more in the artifacts" % (len(unique) - 300))
+          if report.get("required_missing"):
+              lines += ["", "**Required manifest missing**: " + json.dumps(report["required_missing"])]
+          text = "\n".join(lines)
+          if len(text) > 60000:
+              text = text[:60000] + "\n... (truncated; see artifacts)"
+          print(text)
+          PY
+          if [[ -n "${PR_NUMBER:-}" ]]; then
+            gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/sweep-digest.md"
+          fi
