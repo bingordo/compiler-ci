@@ -12,7 +12,7 @@ concurrency:
 jobs:
   forced-sweep:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 180
     container:
       image: ghcr.io/edgcpp/ci-runner@sha256:14b3948c2ce12cfa5472e5a6c468393d15426f3a67685cc35d830ea5db2acdf8
     defaults:
@@ -191,14 +191,14 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
-          if [[ ! -s "$RUNNER_TEMP/gcc-forced-sweep/report.json" ]]; then
-            echo "No report.json retained; run failed before the corpus executed."
-            exit 0
-          fi
           python3 - "$RUNNER_TEMP/gcc-forced-sweep/report.json" > "$RUNNER_TEMP/sweep-digest.md" <<'PY'
-          import json, sys
+          import json, os, sys
           from collections import Counter
-          report = json.load(open(sys.argv[1]))
+          path = sys.argv[1]
+          if not os.path.isfile(path) or os.path.getsize(path) == 0:
+              print("### Forced full gcc.dg/compat sweep\n\nNo report.json retained; the run failed before the corpus executed (build or setup failure, or timeout). See the run log for details.")
+              sys.exit(0)
+          report = json.load(open(path))
           records = report.get("records", [])
           planned = report.get("planned_records")
           lines = ["### Forced full gcc.dg/compat sweep digest",
@@ -256,5 +256,12 @@ jobs:
           print(text)
           PY
           if [[ -n "${PR_NUMBER:-}" ]]; then
-            gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/sweep-digest.md"
+            python3 -c 'import json, sys; json.dump({"body": open(sys.argv[1]).read()}, open(sys.argv[2], "w"))' \
+              "$RUNNER_TEMP/sweep-digest.md" "$RUNNER_TEMP/sweep-digest-payload.json"
+            curl --proto '=https' --tlsv1.2 --fail --silent --show-error \
+              -H "Authorization: token $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              -X POST "https://api.github.com/repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
+              -H "Content-Type: application/json" \
+              --data-binary "@$RUNNER_TEMP/sweep-digest-payload.json"
           fi
