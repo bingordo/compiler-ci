@@ -72,21 +72,39 @@ def parse_counts(report_dir: Path, sha: str) -> tuple[list[dict[str, str]], bool
         base.require(edits <= visits <= count,
                      f"invalid pass activity counts for {key}")
     base.require(found == EXPECTED, "missing pass mode/stage row")
-    # One successful source optimizer invocation observes each core pass once.
-    # A truncated campaign may have no visits for later modes.
+    # O2 observes executed stages only. Promotion and inlining are
+    # policy-dependent; ConstantFold is subsumed by SCCP, and the default
+    # source options do not enable Select lowering. CTFE retries run with
+    # inlining disabled. Keep mandatory stage denominators strict.
+    optional = {"pre_inline_promotion", "inlining", "post_inline_promotion",
+                "constant_fold", "if_conversion"}
+    visits = {(row["mode"], row["stage"]): int(row["visits"]) for row in data}
     for mode in MODES:
-        count_by_core = {
-            int(row["visits"]) for row in data
-            if row["mode"] == mode and row["stage"].startswith("core.")
-        }
-        base.require(len(count_by_core) == 1,
-                     f"inconsistent core stage visit totals in mode {mode}")
-        expected_visits = next(iter(count_by_core))
-        for stage in ("ctfe", "native_integer"):
-            observed = next(int(row["visits"]) for row in data
-                            if row["mode"] == mode and row["stage"] == stage)
-            base.require(observed == expected_visits,
-                         f"{mode} {stage} visits do not match core invocations")
+        invocations = visits[mode, "ctfe"]
+        base.require(visits[mode, "native_integer"] == invocations,
+                     f"{mode} native_integer visits do not match core invocations")
+        for phase in ("core", "retry"):
+            expected_visits = invocations if phase == "core" else visits[mode, "retry.sccp"]
+            base.require(expected_visits <= invocations,
+                         f"{mode} retry exceeds source invocations")
+            for name in CORE:
+                observed = visits[mode, f"{phase}.{name}"]
+                if name not in optional:
+                    base.require(observed == expected_visits,
+                                 f"inconsistent {phase} stage visit totals in mode {mode}: {name}")
+                elif name in ("constant_fold", "if_conversion"):
+                    base.require(observed == 0,
+                                 f"unexpected {phase}.{name} visits in mode {mode}")
+                elif phase == "retry" or mode == "disabled":
+                    expected = expected_visits if name == "post_inline_promotion" else 0
+                    base.require(observed == expected,
+                                 f"unexpected {phase}.{name} visits in mode {mode}")
+                elif name == "post_inline_promotion":
+                    base.require(observed <= expected_visits,
+                                 f"excess {phase}.{name} visits in mode {mode}")
+                else:
+                    base.require(observed == expected_visits,
+                                 f"missing {phase}.{name} visits in mode {mode}")
     return data, summary["stopped_at_budget"] == "true"
 
 
