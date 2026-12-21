@@ -1,0 +1,192 @@
+name: GCC driver EDG output modes candidate
+
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/verify-gcc-edg-output-2889.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gcc-edg-output-2889-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native-c-headers:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    container:
+      image: ghcr.io/edgcpp/ci-runner@sha256:14b3948c2ce12cfa5472e5a6c468393d15426f3a67685cc35d830ea5db2acdf8
+    defaults:
+      run:
+        shell: edg-container-exec "bash -eo pipefail {0}"
+    env:
+      EDG_SOURCE_SHA: 799603e0b5ab272d9418e2d44a53a95bc73dfdc4
+      EDG_RELEASE_TAG: edgcpfe-ci-799603e0b5ab
+      EDG_RELEASE_SHA256: fa769825e70766fbefe017806816b2338acd03daa93bb5562369c293972ce64c
+      RUST_TOOLCHAIN_VERSION: 1.99.1
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      EDGCPP_SOURCE_DIR: ${{ github.workspace }}/edgcpp
+      EDGCPP_COMPILE_COMMANDS: ${{ github.workspace }}/edgcpp/build/gcc-release/compile_commands.json
+      EDGCPP_LIB_DIR: ${{ github.workspace }}/edgcpp/build/gcc-release/lib
+      EDGCPP_EDG_REVISION: 799603e0b5ab272d9418e2d44a53a95bc73dfdc4
+    steps:
+      - name: Check out exact native compiler source PR #5788
+        uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: 05bce504066a9565d1235894b154564f1c7d5932
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - name: Verify compiler revision
+        working-directory: compiler
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 05bce504066a9565d1235894b154564f1c7d5932
+          echo "Native compiler SHA: $(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+      - name: Check out pinned EDG headers
+        uses: actions/checkout@v4
+        with:
+          repository: bingundu/edgcpp
+          ref: 799603e0b5ab272d9418e2d44a53a95bc73dfdc4
+          path: edgcpp
+          persist-credentials: false
+      - name: Configure matching EDG metadata and error headers
+        working-directory: edgcpp
+        env:
+          EDG_BASE: ${{ github.workspace }}/edgcpp/bases/docker/dev-env/gcc
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EDG_SOURCE_SHA"
+          cmake --preset linux-gcc-release \
+            -DEDG_BUILD_LIB=OFF -DEDG_BUILD_CALLABLE_LIBRARY=ON \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+          cmake --build build/gcc-release --target error-info --parallel 2
+      - name: Download and SHA256-verify prebuilt EDG archive
+        working-directory: edgcpp
+        run: |
+          set -euo pipefail
+          mkdir -p build/gcc-release/lib build/prebuilt-edg
+          curl --fail --location --silent --show-error --retry 4 --retry-delay 2 \
+            "https://github.com/bingundu/edgcpp/releases/download/$EDG_RELEASE_TAG/edgcpfe-ci-x86_64-callable-release-linux-x86_64.tar.gz" \
+            --output build/prebuilt-edg/archive.tar.gz
+          printf '%s  %s\n' "$EDG_RELEASE_SHA256" build/prebuilt-edg/archive.tar.gz | sha256sum --check
+          tar -xzf build/prebuilt-edg/archive.tar.gz -C build/prebuilt-edg
+          grep -Fx "commit=$EDG_SOURCE_SHA" build/prebuilt-edg/BUILD-INFO.txt
+          test -s build/prebuilt-edg/lib/libedgcpfe.a
+          cp build/prebuilt-edg/lib/libedgcpfe.a build/gcc-release/lib/libedgcpfe.a
+      - name: Install pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          if ! command -v cargo >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+              sh -s -- -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN_VERSION"
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup toolchain install "$RUST_TOOLCHAIN_VERSION" --profile minimal
+          rustup default "$RUST_TOOLCHAIN_VERSION"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: compiler/tools/edg-driver -> target
+          key: edg-hosted-c-system-includes-v1
+      - name: Build and test EDG GCC frontend
+        working-directory: compiler
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --manifest-path tools/edg-driver/Cargo.toml --bin compiler-edg-driver gcc_adapter::tests -- --nocapture
+          cargo test --manifest-path tools/edg-driver/Cargo.toml --bin compiler-edg-driver system_includes::tests -- --nocapture
+          cargo build --manifest-path tools/edg-driver/Cargo.toml --bin compiler-edg-driver
+      - name: Compile mixed C and C++ through shared driver in one process
+        working-directory: edgcpp/build/gcc-release
+        run: |
+          set -euo pipefail
+          source ./environment.sh
+          bin="$GITHUB_WORKSPACE/compiler/tools/edg-driver/target/debug/compiler-edg-driver"
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          cd "$d"
+          ln -s "$bin" ticc
+          ln -s "$bin" 'tic++'
+          printf 'int answer(void) { return 42; }\n' > answer.c
+          printf 'extern "C" int answer(void); int main() { return answer() != 42; }\n' > main.cc
+          ./ticc -c answer.c main.cc
+          test -s answer.o && test -s main.o
+          ./tic++ answer.o main.o -o app
+          ./app
+          ./tic++ -xc answer.c -xnone main.cc -o mixed
+          ./mixed
+          printf 'int main() { return 0; }\n' > inferred.c
+          ./tic++ inferred.c -o inferred
+          ./inferred
+          mkdir local sys
+          printf '#define VALUE 42\n' > local/value.h
+          printf '#define OFFSET 0\n' > sys/offset.h
+          printf '#include "value.h"\n#include <offset.h>\nint main(void) { return VALUE+OFFSET != 42; }\n' > deps.c
+          ./ticc -Ilocal -isystem sys -E deps.c -o pre.i
+          grep -Eq 'return[[:space:]]+42' pre.i
+          ./ticc -Ilocal -isystem sys -E deps.c > stdout.i
+          cmp pre.i stdout.i
+          ./ticc -Ilocal -isystem sys -S deps.c -o deps.s -MMD -MF deps.d -MQ 'target name' -MP
+          grep -F 'target\ name:' deps.d
+          grep -F 'value.h' deps.d
+          ! grep -F 'offset.h' deps.d
+          gcc deps.s -o asm-app
+          ./asm-app
+          ./ticc -Ilocal -isystem sys -c deps.c -o deps.o -MD -MF full.d -MT build.o -MP
+          grep -F 'build.o:' full.d
+          grep -F 'value.h' full.d
+          grep -F 'offset.h' full.d
+          gcc deps.o -o obj-app
+          ./obj-app
+          printf 'sentinel\n' > failed.d
+          printf 'int broken( {\n' > bad.c
+          if ./ticc -MD -MF failed.d -c bad.c -o bad.o; then exit 1; fi
+          grep -Fx sentinel failed.d
+          test ! -e bad.o
+          ./tic++ -S main.cc -o main.s
+          c++ main.s answer.o -o cpp-asm
+          ./cpp-asm
+          echo 'EDG_GCC_SHARED_DRIVER=PASS' >> "$GITHUB_STEP_SUMMARY"
+  mini-c-parity:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: 05bce504066a9565d1235894b154564f1c7d5932
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.CI_KEY }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: compiler -> target
+      - name: Native GCC planner and Mini-C regression
+        working-directory: compiler
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 05bce504066a9565d1235894b154564f1c7d5932
+          cargo test -p compiler --bin compiler gcc_driver_cases -- --nocapture
+          cargo test -p compiler --bin compiler gcc_driver::target_tests -- --nocapture
+          cargo build -p compiler --bin ticc
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          bin="$PWD/target/debug/ticc"
+          cd "$d"
+          printf 'int answer(void) { return 42; }\n' > answer.c
+          printf 'int answer(void); int main(void) { return answer() != 42; }\n' > main.c
+          "$bin" -c answer.c main.c
+          "$bin" answer.o main.o -o app
+          ./app
+          "$bin" main.c answer.c -o linked
+          ./linked
+          echo 'MINI_C_SHARED_DRIVER=PASS' >> "$GITHUB_STEP_SUMMARY"
