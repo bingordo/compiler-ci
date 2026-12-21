@@ -1,0 +1,141 @@
+name: One-off large Csmith compile-time profile
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/bench-large-csmith.yml'
+      - 'tools/large_csmith_compile_bench.py'
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: large-csmith-bench-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  compile-time:
+    if: github.head_ref == 'bench/large-csmith-compile-time' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: 3c2754759b877202014dacab7717af7075e11e65
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - name: Prepare toolchain and source
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/csmith-bench"
+          git -C compiler rev-parse HEAD | tee "$RUNNER_TEMP/csmith-bench/compiler-sha"
+          # The preserved .i files are already preprocessed. No Csmith
+          # installation or package repository refresh is needed.
+          gcc --version > "$RUNNER_TEMP/csmith-bench/gcc.txt"
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path("compiler/tools/mini-c-driver/Cargo.toml")
+          text=p.read_text()
+          old="ssh://git@github.com/bingordo/mini-c.git"
+          p.write_text(text.replace(old,"https://github.com/bingordo/mini-c.git"))
+          PY
+      - uses: actions/download-artifact@v4
+        with:
+          name: large-csmith-compile-time
+          run-id: 46029541162
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/original-csmith
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: compiler/tools/mini-c-driver -> target
+          key: mini-c-release-csmith-profile-v1
+      - name: Enable existing optimizer timing sinks without changing optimization policy
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("compiler/crates/opt/src/typed_pipeline.rs")
+          s = p.read_text()
+          old_core = """        CheckedSourceScope::Core =>
+                      optimize_typeid_source_impl(module,options,None,None,TypeIdOptimizationLevel::O2,owned).map(|_| ()),"""
+          new_core = """        CheckedSourceScope::Core => {
+                      let mut profile = crate::native_integer_algebra::NativeIntegerPhaseProfile::default();
+                      let result = optimize_typeid_source_impl(module,options,Some(&mut profile),None,TypeIdOptimizationLevel::O2,owned);
+                      for (i,name) in TYPED_CORE_PASS_NAMES.iter().enumerate() {
+                          eprintln!("OPT_TIME_PASS\\t{name}\\t{}\\t{}",profile.source_core_pass_ns[i],profile.source_core_retry_pass_ns[i]);
+                      }
+                      result.map(|_| ())
+                  },"""
+          assert s.count(old_core) == 1
+          s = s.replace(old_core, new_core)
+          old = "CoreProfileSinks {pass_timing:None,pass_profile:None,licm_detail:None,"
+          assert s.count(old) == 1
+          s = s.replace(old, "CoreProfileSinks {pass_timing:Some(&mut pass_ns),pass_profile:None,licm_detail:None,")
+          old = "    let stats=optimize_typed_core_on_owned(work,"
+          assert s.count(old) == 1
+          s = s.replace(old, "    let mut pass_ns = [0u128; 21];\n" + old)
+          old = "    let result=finish(work,stats)?;"
+          assert s.count(old) == 1
+          s = s.replace(old, '    for (i,name) in TYPED_CORE_PASS_NAMES.iter().enumerate() { eprintln!("OPT_TIME_PASS\\t{name}\\t{}\\t0",pass_ns[i]); }\n' + old)
+          p.write_text(s)
+          PY
+          git -C compiler diff -- crates/opt/src/typed_pipeline.rs > "$RUNNER_TEMP/csmith-bench/timing.patch"
+      - name: Build production native driver in release mode
+        run: |
+          set -euo pipefail
+          cargo build --release --manifest-path compiler/tools/mini-c-driver/Cargo.toml -p compiler-mini-c --bin compiler-mini-c 2>&1 | tee "$RUNNER_TEMP/csmith-bench/build.log"
+          sha256sum compiler/tools/mini-c-driver/target/release/compiler-mini-c > "$RUNNER_TEMP/csmith-bench/driver-sha256"
+      - name: Profile strict versus omit-unused on original large input
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/csmith-bench"
+          original="$RUNNER_TEMP/original-csmith"
+          python3 - "$original" "$out" <<'PY'
+          import hashlib, json, pathlib, shutil, sys
+          src, dst = map(pathlib.Path, sys.argv[1:])
+          report = json.loads((src/"report.json").read_text())
+          for seed in (1001,1002):
+              case = next(c for c in report["cases"] if c["seed"] == seed)
+              for ext,key in (("c","source_sha256"),("i","preprocessed_sha256")):
+                  p = src/f"case-{seed}.{ext}"
+                  assert hashlib.sha256(p.read_bytes()).hexdigest() == case[key]
+                  shutil.copyfile(p,dst/p.name)
+              print("VERIFIED_INPUT",seed,case["lines"],case["preprocessed_sha256"])
+          PY
+          lscpu > "$out/host.txt"
+          bin="$PWD/compiler/tools/mini-c-driver/target/release/compiler-mini-c"
+          export LC_ALL=C
+          gcc -O2 -w "$out/case-1002.i" -o "$out/reference" -lm
+          timeout 20s "$out/reference" > "$out/reference.checksum"
+          failures=0
+          for mode in native-omit native; do
+            p="$out/stage-$mode"
+            cmd=("$bin" "$out/case-1002.i" --emit obj -o "$p.o")
+            if [ "$mode" = native-omit ]; then cmd+=(--omit-unreferenced-static-bodies); fi
+            set +e
+            COMPILER_BACKEND_TIME_REPORT=1 /usr/bin/time -o "$p.time" -f '%e %U %S %M' timeout --kill-after=5s 900s "${cmd[@]}" > "$p.log" 2>&1
+            status=$?
+            set -e
+            echo "PROFILE_EXIT $mode $status"
+            cat "$p.time"
+            cat "$p.log"
+            if [ "$status" = 0 ]; then
+              size -A "$p.o" | tee "$p.sections"
+              nm -S --size-sort "$p.o" > "$p.symbols"
+              gcc "$p.o" -o "$p.exe" -lm
+              timeout 20s "$p.exe" > "$p.checksum"
+              cmp "$out/reference.checksum" "$p.checksum"
+              echo "CHECKSUM_MATCH $mode"
+            else
+              failures=1
+            fi
+          done
+          exit "$failures"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: large-csmith-compile-profile
+          path: ${{ runner.temp }}/csmith-bench/
+          retention-days: 14
