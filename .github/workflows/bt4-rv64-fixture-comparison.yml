@@ -1,0 +1,121 @@
+name: RG2 Wasm exact coverage refresh
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/bt4-rv64-fixture-comparison.yml']
+permissions:
+  contents: read
+jobs:
+  workspace:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'bt4/rv64-fixture-comparison'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        source: [aec7e41a3eb018c436053d9da3a1f2d972b92fdf, 1cd23b39cb208474136fa5f5f67400036f0100b1, 24546827dcf45c347c83b69146db8bcc8d5c429f]
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+    steps:
+      - uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.CI_KEY }}
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: ${{ matrix.source }}
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - name: Verify source and frontend access
+        run: |
+          test "$(git rev-parse HEAD)" = "${{ matrix.source }}"
+          git rev-parse HEAD
+          bash tools/configure_github_ssh_host.sh
+          git ls-remote ssh://git@github.com/bingordo/oberon.git HEAD >/dev/null
+      - name: Install full workspace oracle tools
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y gdb bison flex texinfo gcc-aarch64-linux-gnu libc6-dev-arm64-cross gcc-riscv64-linux-gnu libc6-dev-riscv64-cross qemu-user
+          node --version
+      - name: Restore verified GNU assembler build
+        id: gas-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/bt4-gnu-as
+          key: bt4-gnu-as-2.47-154ab23-ubuntu24-v1
+      - name: Build pinned GNU assembler when needed
+        if: steps.gas-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fLsS --retry 3 -o binutils-2.47.tar.xz https://mirrors.kernel.org/sourceware/binutils/releases/binutils-2.47.tar.xz
+          echo '154ab23b60070e8f27013c22977f1129425d67d1e8acd6e13010e617811e4cff  binutils-2.47.tar.xz' | sha256sum --check
+          tar -xf binutils-2.47.tar.xz
+          mkdir binutils-build
+          cd binutils-build
+          ../binutils-2.47/configure --disable-nls --disable-gdb --disable-gprofng --disable-sim --disable-gold --disable-ld --disable-werror
+          make -j"$(nproc)" all-gas > "$RUNNER_TEMP/bt4-gas-build.log" 2>&1 || { tail -100 "$RUNNER_TEMP/bt4-gas-build.log"; exit 1; }
+          install -D gas/as-new "$RUNNER_TEMP/bt4-gnu-as/as"
+      - name: Require supported assembler capabilities
+        run: |
+          export PATH="$RUNNER_TEMP/bt4-gnu-as:$PATH"
+          as --version
+          python3 tools/probe_binutils.py --json "$RUNNER_TEMP/binutils-capabilities.json"
+          echo "$RUNNER_TEMP/bt4-gnu-as" >> "$GITHUB_PATH"
+      - name: Cache assembler after successful capability probes
+        if: steps.gas-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/bt4-gnu-as
+          key: bt4-gnu-as-2.47-154ab23-ubuntu24-v1
+      - name: Run full instrumented Wasm crate and Node oracles
+        id: cov
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("Cargo.toml")
+          s = p.read_text()
+          assert '"crates/driver", ' in s
+          p.write_text(s.replace('"crates/driver", ', ''))
+          PY
+          rustup component add llvm-tools-preview
+          cargo install cargo-llvm-cov --version 0.9.2 --locked
+          export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_TERM_COLOR=never
+          status=0
+          /usr/bin/time -f 'coverage wall=%e user=%U system=%S' cargo llvm-cov -p compiler-backend-wasm --no-report --no-fail-fast >"$RUNNER_TEMP/cov-test.log" 2>&1 || status=$?
+          python3 - <<'PY'
+          import collections, os, re
+          from pathlib import Path
+          s = (Path(os.environ['RUNNER_TEMP']) / 'cov-test.log').read_text(errors='replace')
+          rows = re.findall(r'test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored', s)
+          print('Coverage test inventory', dict(zip(('passed','failed','ignored'), map(sum, zip(*(map(int,r) for r in rows))))), 'summaries',len(rows))
+          for line in s.splitlines():
+              if line.startswith(('coverage wall=', 'test result: FAILED')):
+                  print(line)
+          PY
+          cargo llvm-cov report --json --output-path "$RUNNER_TEMP/cov.json"
+          python3 - <<'PY'
+          import collections, json, os, re
+          from pathlib import Path
+          totals = collections.defaultdict(lambda: {k:[0,0] for k in ('lines','regions','functions')})
+          for unit in json.loads((Path(os.environ['RUNNER_TEMP'])/'cov.json').read_text())['data']:
+              for f in unit['files']:
+                  m = re.search(r'/crates/([^/]+)/src/(.+)$', f['filename'])
+                  if not m or not Path(f['filename']).is_relative_to(Path.cwd()):
+                      continue
+                  name, rel = m.groups()
+                  if '/tests/' in '/'+rel or rel.endswith('_tests.rs'):
+                      continue
+                  group = 'generated' if 'generated' in rel else 'other src'
+                  for k in totals[name,group]:
+                      row=f['summary'][k]
+                      totals[name,group][k][0] += row['covered']
+                      totals[name,group][k][1] += row['count']
+          assert totals, 'No production source coverage classified'
+          for (name,group), counts in sorted(totals.items()):
+              print('RG2_COVERAGE', name, group, json.dumps(counts, sort_keys=True))
+          PY
+          exit "$status"
