@@ -91,13 +91,14 @@ jobs:
           set -euo pipefail
           # Use Cargo's real dependency graph; the planner now shares C warning parsing.
           timeout --signal=TERM --kill-after=10s 8m cargo test -p compiler --bin compiler --manifest-path compiler/Cargo.toml gcc_driver_cases:: -- --nocapture
-      - name: Native Rust GCC vs Python adapter and original CLI
+      - name: Public ticc vs Python adapter and original CLI
         shell: bash
         run: |
           set -euo pipefail
           d="$(mktemp -d)"
           trap 'rm -rf "$d"' EXIT
           compiler="$PWD/compiler/target/debug/compiler"
+          ticc="$PWD/compiler/target/debug/ticc"
           adapter="$PWD/compiler/tools/compiler-gcc.py"
           cd "$d"
           cat > hello.c <<'EOF'
@@ -105,11 +106,11 @@ jobs:
           int main(void) { return helper() == 42 ? 0 : 1; }
           EOF
           printf 'int helper(void) { return 42; }\n' > helper.c
-          "$compiler" --gcc-driver -c hello.c helper.c -g0
+          "$ticc" -c hello.c helper.c -g0
           test -s hello.o && test -s helper.o
           gcc hello.o helper.o -o rust-compiled
           ./rust-compiled
-          "$compiler" --gcc-driver -S hello.c -o hello.s
+          "$ticc" -S hello.c -o hello.s
           test -s hello.s
           gcc hello.s helper.o -o rust-assembly
           ./rust-assembly
@@ -119,16 +120,16 @@ jobs:
           test -s native.o
           gcc native.o helper.o -o original-cli
           ./original-cli
-          "$compiler" --gcc-driver -c hello.c -Werror -o warning-clean.o
+          "$ticc" -c hello.c -Werror -o warning-clean.o
           test -s warning-clean.o
           for rejected in '-O2' '-std=c17'; do
-            if "$compiler" --gcc-driver -c hello.c "$rejected" -o invalid.o; then
+            if "$ticc" -c hello.c "$rejected" -o invalid.o; then
               echo "Rust GCC mode unexpectedly accepted $rejected" >&2
               exit 1
             fi
           done
           test ! -e invalid.o
-          "$compiler" --gcc-driver hello.c helper.c -o program
+          "$ticc" hello.c helper.c -o program
           ./program
           echo 'RUST_GCC_IN_PROCESS_COMPILE_AND_ASM=PASS' >> "$GITHUB_STEP_SUMMARY"
 
@@ -139,6 +140,7 @@ jobs:
           d="$(mktemp -d)"
           trap 'rm -rf "$d"' EXIT
           compiler="$PWD/compiler/target/debug/compiler"
+          ticc="$PWD/compiler/target/debug/ticc"
           python_adapter="$PWD/compiler/tools/compiler-gcc.py"
           cd "$d"
           mkdir -p include
@@ -150,7 +152,7 @@ jobs:
           #endif
           int main(void) { return VALUE == BUILD_TAG ? 0 : 1; }
           EOF
-          "$compiler" --gcc-driver -c -std=c11 -Iinclude -DBUILD_TAG=42 \
+          "$ticc" -c -std=c11 -Iinclude -DBUILD_TAG=42 \
             -MD -MF rust.d -MT rust.o -MP main.c -o rust.o
           test -s rust.o
           test -s rust.d
@@ -169,14 +171,14 @@ jobs:
           # A failed native compilation must not replace an earlier depfile.
           printf 'sentinel\n' > failure.d
           printf 'int bad(void) { return missing_identifier; }\n' > bad.c
-          if "$compiler" --gcc-driver -c -MD -MF failure.d \
+          if "$ticc" -c -MD -MF failure.d \
                bad.c -o bad.o; then
             echo 'unsupported C unexpectedly compiled' >&2
             exit 1
           fi
           grep -Fx 'sentinel' failure.d
           # Output path preflight must happen before touching source or depfile.
-          if "$compiler" --gcc-driver -c -MD -MF main.c main.c -o safe.o; then
+          if "$ticc" -c -MD -MF main.c main.c -o safe.o; then
             echo 'depfile aliased source' >&2
             exit 1
           fi
@@ -184,7 +186,7 @@ jobs:
           test ! -e safe.o
           # Header change and fresh compile must reflect new native output.
           printf '#define VALUE 43\n' > include/answer.h
-          "$compiler" --gcc-driver -c -std=c11 -Iinclude -DBUILD_TAG=42 \
+          "$ticc" -c -std=c11 -Iinclude -DBUILD_TAG=42 \
             -MD -MF rust.d -MT rust.o main.c -o rust.o
           gcc rust.o -o changed
           if ./changed; then
@@ -194,13 +196,14 @@ jobs:
             test "$?" -eq 1
           fi
           echo 'RUST_GCC_CPP_DEPFILE_PARITY=PASS' >> "$GITHUB_STEP_SUMMARY"
-      - name: GCC Rust source/object linker order and Python differential
+      - name: Public ticc source/object linker order and Python differential
         shell: bash
         run: |
           set -euo pipefail
           d="$(mktemp -d)"
           trap 'rm -rf "$d"' EXIT
           compiler="$PWD/compiler/target/debug/compiler"
+          ticc="$PWD/compiler/target/debug/ticc"
           adapter="$PWD/compiler/tools/compiler-gcc.py"
           cd "$d"
           mkdir -p include
@@ -216,43 +219,44 @@ jobs:
           EOF
           printf 'int ext(void) { return 10; }\n' > ext.c
           cc -c ext.c -o ext.o
-          "$compiler" --gcc-driver -std=c11 -Iinclude \
+          "$ticc" -std=c11 -Iinclude \
             -fno-inline main.c ext.o helper.c -lm -o rust-linked
           ./rust-linked
           COMPILER_NATIVE_DRIVER="$compiler" python3 "$adapter" \
             -std=c11 -Iinclude -fno-inline main.c ext.o helper.c -lm -o py-linked
           ./py-linked
           # Test successful object-only linking and a separate missing-main failure.
-          "$compiler" --gcc-driver -std=c11 -Iinclude -c main.c helper.c
-          "$compiler" --gcc-driver main.o ext.o helper.o -o objects-linked
+          "$ticc" -std=c11 -Iinclude -c main.c helper.c
+          "$ticc" main.o ext.o helper.o -o objects-linked
           ./objects-linked
-          if "$compiler" --gcc-driver ext.o -o object-only; then
+          if "$ticc" ext.o -o object-only; then
             echo 'unexpectedly linked ext.o without main' >&2
             exit 1
           fi
           test ! -e object-only
-          "$compiler" --gcc-driver -Iinclude main.c helper.c ext.o -Werror -o warning-clean-link
+          "$ticc" -Iinclude main.c helper.c ext.o -Werror -o warning-clean-link
           ./warning-clean-link
           for opt in -shared; do
-            if "$compiler" --gcc-driver -Iinclude main.c helper.c ext.o "$opt" -o rejected; then
+            if "$ticc" -Iinclude main.c helper.c ext.o "$opt" -o rejected; then
               echo "unexpectedly accepted unsupported link flag $opt" >&2
               exit 1
             fi
           done
           test ! -e rejected
-          if "$compiler" --gcc-driver main.c -o main.c; then
+          if "$ticc" main.c -o main.c; then
             echo 'unexpectedly overwrote source with executable' >&2
             exit 1
           fi
           test -s main.c
           echo 'RUST_GCC_NATIVE_HOST_LINK_PARITY=PASS' >> "$GITHUB_STEP_SUMMARY"
-      - name: Rust GCC -E and compiler identity probe parity
+      - name: Public ticc -E and legacy identity probe parity
         shell: bash
         run: |
           set -euo pipefail
           c="$PWD/compiler/target/debug/compiler"
           py="$PWD/compiler/tools/compiler-gcc.py"
           test "$("$c" --gcc-driver --version)" = "$(python3 "$py" --version)"
+          ticc="$PWD/compiler/target/debug/ticc"
           d="$(mktemp -d)"
           trap 'rm -rf "$d"' EXIT
           cd "$d"
@@ -262,10 +266,10 @@ jobs:
           #include "result.h"
           int main(void) { return RESULT == 42 ? 0 : 1; }
           EOF
-          "$c" --gcc-driver -E -std=c11 -I inc source.c -o rust.i
+          "$ticc" -E -std=c11 -I inc source.c -o rust.i
           python3 "$py" -E -std=c11 -I inc source.c -o python.i
           cmp rust.i python.i
-          "$c" --gcc-driver -xc -c source.c -Iinc -o native.o
+          "$ticc" -xc -c source.c -Iinc -o native.o
           gcc native.o -o program
           ./program
           echo 'RUST_GCC_PREPROCESS_AND_PROBES=PASS' >> "$GITHUB_STEP_SUMMARY"
@@ -273,7 +277,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          c="$PWD/compiler/target/debug/compiler"
+          c="$PWD/compiler/target/debug/ticc"
           tc="$PWD/compiler/tools/cmake/typeid-gcc-adapter-toolchain.cmake"
           d="$(mktemp -d)"
           trap 'rm -rf "$d"' EXIT
@@ -293,7 +297,6 @@ jobs:
             test "$generator" = Ninja || suffix=make
             cmake -S "$d/src" -B "$d/$suffix" -G "$generator" \
               -DCMAKE_C_COMPILER="$c" \
-              -DCMAKE_C_COMPILER_ARG1=--gcc-driver \
               -DCMAKE_TOOLCHAIN_FILE="$tc"
             cmake --build "$d/$suffix"
             "$d/$suffix/probe"
