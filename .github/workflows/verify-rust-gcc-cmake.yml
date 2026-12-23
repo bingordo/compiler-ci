@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: bingordo/compiler
-          ref: main
+          ref: f57a7e5d22fe23e3f0227c283917195d9f02516f
           path: compiler
           ssh-key: ${{ secrets.CI_KEY }}
           persist-credentials: false
@@ -85,6 +85,49 @@ jobs:
             "$build/probe"
           done
           echo 'TICC_PUBLIC_ENTRY=PASS' >> "$GITHUB_STEP_SUMMARY"
+      - name: Native GCC optimization policy and preprocessing parity
+        shell: bash
+        run: |
+          set -euo pipefail
+          ticc="$PWD/compiler/target/debug/ticc"
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          cd "$d"
+          cat > level.c <<'EOF'
+          #ifdef __OPTIMIZE__
+          #define LEVEL 1
+          #else
+          #define LEVEL 0
+          #endif
+          int main(void) { return LEVEL; }
+          EOF
+          for level in -O0 -O -O1 -O2; do
+            expected=1
+            test "$level" != -O0 || expected=0
+            for option in internal hosted; do
+              extra=()
+              test "$option" != hosted || extra=(-std=c11 -MD -MF level.d)
+              "$ticc" "$level" "${extra[@]}" -c level.c -o level.o
+              cc level.o -o level
+              status=0
+              ./level || status=$?
+              test "$status" = "$expected"
+            done
+            "$ticc" "$level" -E level.c -o level.i
+            grep -Eq "return[[:space:]]+$expected;" level.i
+            "$ticc" "$level" -S level.c -o level.s
+            cc level.s -o level
+            status=0
+            ./level || status=$?
+            test "$status" = "$expected"
+          done
+          "$ticc" -O2 -O0 level.c -o level
+          ./level
+          "$ticc" -O2 -U__OPTIMIZE__ level.c -o level
+          ./level
+          if "$ticc" -O3 -c level.c -o rejected.o; then exit 1; fi
+          test ! -e rejected.o
+          echo 'TICC_OPTIMIZATION_POLICY=PASS' >> "$GITHUB_STEP_SUMMARY"
       - name: Rust GCC planner regression tests
         shell: bash
         run: |
