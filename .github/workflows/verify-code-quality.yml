@@ -6,8 +6,7 @@ on:
         description: Compiler source revision
         type: string
         default: main
-  push:
-    branches: [main]
+  pull_request:
     paths: ['.github/workflows/verify-code-quality.yml']
 permissions:
   contents: read
@@ -20,7 +19,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: bingordo/compiler
-          ref: ${{ inputs.source_ref || '75770d390714e50207498004724fcc1054a16e63' }}
+          ref: ${{ inputs.source_ref || 'e2d0f68b565b9e33ee35b2055bb3b9cfc8889809' }}
           path: compiler
           ssh-key: ${{ secrets.CI_KEY }}
           persist-credentials: false
@@ -43,6 +42,10 @@ jobs:
           set -euo pipefail
           sed -i 's|ssh://git@github.com/bingordo/mini-c.git|https://github.com/bingordo/mini-c.git|g' compiler/tools/mini-c-driver/Cargo.toml
           cargo build --manifest-path compiler/tools/mini-c-driver/Cargo.toml -p compiler-mini-c --bin compiler-mini-c
+      - name: Run focused driver line-table regressions
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path compiler/tools/mini-c-driver/Cargo.toml -p compiler-mini-c --lib checked_source_debug
       - name: Compare unoptimized source attribution
         run: |
           set -euo pipefail
@@ -66,6 +69,19 @@ jobs:
           python3 compiler/tools/code-quality/compare.py "$d/kernel.c" --output "$d/optimized" \
             --reference 'gcc -O2 -fcf-protection=none -g -c {src} -o {out}' \
             --candidate "$driver {src} -gline-tables-only --emit obj -o {out}"
+      - name: Verify array-search text and unwind parity
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/quality"
+          driver="$PWD/compiler/tools/mini-c-driver/target/debug/compiler-mini-c"
+          printf '%s\\n' 'int find(int *p,int n,int v) {' ' for(int i=0;i<n;++i) if(p[i]==v)return i;' ' return -1;' '}' > "$d/find-parity.c"
+          "$driver" "$d/find-parity.c" --emit obj -o "$d/find-plain.o"
+          "$driver" "$d/find-parity.c" -gline-tables-only --emit obj -o "$d/find-debug.o"
+          for section in .text .eh_frame; do
+            objcopy --dump-section "$section=$d/find-plain$section" "$d/find-plain.o"
+            objcopy --dump-section "$section=$d/find-debug$section" "$d/find-debug.o"
+            cmp "$d/find-plain$section" "$d/find-debug$section"
+          done
       - name: Compare representative optimized kernels
         if: always() && steps.native_build.outcome == 'success'
         run: |
