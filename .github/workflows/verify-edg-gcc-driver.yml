@@ -44,14 +44,14 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: bingordo/compiler
-          ref: ${{ inputs.compiler_ref || 'main' }}
+          ref: ${{ inputs.compiler_ref || '01294b1e104355f6db241aa6a0a27a8313ecdb71' }}
           path: compiler
           ssh-key: ${{ secrets.CI_KEY }}
           persist-credentials: false
       - name: Record compiler revision
         working-directory: compiler
         env:
-          COMPILER_REF: ${{ inputs.compiler_ref || 'main' }}
+          COMPILER_REF: ${{ inputs.compiler_ref || '01294b1e104355f6db241aa6a0a27a8313ecdb71' }}
         run: |
           set -euo pipefail
           sha="$(git rev-parse HEAD)"
@@ -145,6 +145,45 @@ jobs:
           printf 'int main() { return 0; }\n' > inferred.c
           tic++ inferred.c -o inferred
           ./inferred
+          cat > opt.c <<'EOF'
+          #ifdef __OPTIMIZE__
+          #define LEVEL 42
+          #else
+          #define LEVEL 41
+          #endif
+          int answer(void) { return LEVEL; }
+          EOF
+          cat > opt.cc <<'EOF'
+          extern "C" int answer(void);
+          #ifdef __OPTIMIZE__
+          #define LEVEL 42
+          #else
+          #define LEVEL 41
+          #endif
+          int main() { return answer() != LEVEL; }
+          EOF
+          for level in -O0 -O -O1 -O2; do
+            expected=42
+            test "$level" != -O0 || expected=41
+            ticc --frontend=edg "$level" -E opt.c -o opt.i
+            grep -Eq "return[[:space:]]+$expected;" opt.i
+            ticc --frontend=edg "$level" -c opt.c -o "opt$level.o" -MD -MF opt.d
+            grep -F opt.c opt.d
+            tic++ "$level" -c opt.cc -o optmain.o
+            c++ "opt$level.o" optmain.o -o opt
+            ./opt
+            ticc --frontend=edg "$level" -S opt.c -o opt.s
+            c++ opt.s optmain.o -o opt
+            ./opt
+          done
+          cmp opt-O1.o opt-O2.o
+          ticc --frontend=edg -O2 -O0 -E opt.c -o opt.i
+          grep -Eq 'return[[:space:]]+41;' opt.i
+          ticc --frontend=edg -O2 -U__OPTIMIZE__ -E opt.c -o opt.i
+          grep -Eq 'return[[:space:]]+41;' opt.i
+          if ticc --frontend=edg -O3 -c opt.c -o rejected.o; then exit 1; fi
+          test ! -e rejected.o
+          echo 'EDG_GCC_OPTIMIZATION=PASS' >> "$GITHUB_STEP_SUMMARY"
           # Use the actual system headers through the public installed name.
           printf '#include <stdio.h>\nint main(void) { return puts("hello") < 0; }\n' > stdio.c
           ticc stdio.c -o stdio-app
@@ -242,10 +281,13 @@ jobs:
           ticc -O2 --frontend=native -c answer.c -o optimized-native.o
           c++ optimized-native.o main.o -o optimized-native
           ./optimized-native
-          if ticc --frontend=edg -O2 -c answer.c -o rejected.o; then exit 1; fi
-          test ! -e rejected.o
-          if ticc --frontend=edg -O2 -E answer.c -o rejected.i; then exit 1; fi
-          test ! -e rejected.i
+          for level in -O0 -O -O1 -O2; do
+            ticc "$level" answer.c main.cc -o opt-mixed
+            ./opt-mixed
+            ticc --frontend=edg "$level" -c answer.c -o opt-edg.o
+            c++ opt-edg.o main.o -o opt-edg
+            ./opt-edg
+          done
           if ticc --frontend=edg -Werror -c answer.c -o rejected.o; then exit 1; fi
           test ! -e rejected.o
           if ticc --frontend=native -c main.cc -o rejected.o; then exit 1; fi
