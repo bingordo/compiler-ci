@@ -44,14 +44,14 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: bingordo/compiler
-          ref: ${{ inputs.compiler_ref || 'main' }}
+          ref: ${{ inputs.compiler_ref || '8e5cb33712fb055a7ea47902bac81dd23dec0fbb' }}
           path: compiler
           ssh-key: ${{ secrets.CI_KEY }}
           persist-credentials: false
       - name: Record compiler revision
         working-directory: compiler
         env:
-          COMPILER_REF: ${{ inputs.compiler_ref || 'main' }}
+          COMPILER_REF: ${{ inputs.compiler_ref || '8e5cb33712fb055a7ea47902bac81dd23dec0fbb' }}
         run: |
           set -euo pipefail
           sha="$(git rev-parse HEAD)"
@@ -142,9 +142,53 @@ jobs:
           ./app
           tic++ -xc answer.c -xnone main.cc -o mixed
           ./mixed
+          cp answer.c ./-E
+          ticc --frontend=native -xc -c -o --compose-modules -- -E
+          test -s ./--compose-modules
+          c++ ./--compose-modules main.o -o option-path-app
+          ./option-path-app
           printf 'int main() { return 0; }\n' > inferred.c
           tic++ inferred.c -o inferred
           ./inferred
+          cat > opt.c <<'EOF'
+          #ifdef __OPTIMIZE__
+          #define LEVEL 42
+          #else
+          #define LEVEL 41
+          #endif
+          int answer(void) { return LEVEL; }
+          EOF
+          cat > opt.cc <<'EOF'
+          extern "C" int answer(void);
+          #ifdef __OPTIMIZE__
+          #define LEVEL 42
+          #else
+          #define LEVEL 41
+          #endif
+          int main() { return answer() != LEVEL; }
+          EOF
+          for level in -O0 -O -O1 -O2; do
+            expected=42
+            test "$level" != -O0 || expected=41
+            ticc --frontend=edg "$level" -E opt.c -o opt.i
+            grep -Eq "return[[:space:]]+$expected;" opt.i
+            ticc --frontend=edg "$level" -c opt.c -o "opt$level.o" -MD -MF opt.d
+            grep -F opt.c opt.d
+            tic++ "$level" -c opt.cc -o optmain.o
+            c++ "opt$level.o" optmain.o -o opt
+            ./opt
+            ticc --frontend=edg "$level" -S opt.c -o opt.s
+            c++ opt.s optmain.o -o opt
+            ./opt
+          done
+          python3 -c 'from pathlib import Path; assert Path("opt-O1.o").read_bytes() == Path("opt-O2.o").read_bytes()'
+          ticc --frontend=edg -O2 -O0 -E opt.c -o opt.i
+          grep -Eq 'return[[:space:]]+41;' opt.i
+          ticc --frontend=edg -O2 -U__OPTIMIZE__ -E opt.c -o opt.i
+          grep -Eq 'return[[:space:]]+41;' opt.i
+          if ticc --frontend=edg -O3 -c opt.c -o rejected.o; then exit 1; fi
+          test ! -e rejected.o
+          echo 'EDG_GCC_OPTIMIZATION=PASS' >> "$GITHUB_STEP_SUMMARY"
           # Use the actual system headers through the public installed name.
           printf '#include <stdio.h>\nint main(void) { return puts("hello") < 0; }\n' > stdio.c
           ticc stdio.c -o stdio-app
@@ -242,10 +286,20 @@ jobs:
           ticc -O2 --frontend=native -c answer.c -o optimized-native.o
           c++ optimized-native.o main.o -o optimized-native
           ./optimized-native
-          if ticc --frontend=edg -O2 -c answer.c -o rejected.o; then exit 1; fi
+          for level in -O0 -O -O1 -O2; do
+            ticc "$level" answer.c main.cc -o opt-mixed
+            ./opt-mixed
+            ticc --frontend=edg "$level" -c answer.c -o opt-edg.o
+            c++ opt-edg.o main.o -o opt-edg
+            ./opt-edg
+          done
+          ticc --frontend=native -c answer.c -o snapshot.o --dump-ir snapshots
+          test -s snapshots/000_input.ir
+          c++ snapshot.o main.o -o snapshot-app
+          ./snapshot-app
+          if ticc --frontend=edg -c answer.c -o rejected.o --dump-ir rejected-dumps; then exit 1; fi
           test ! -e rejected.o
-          if ticc --frontend=edg -O2 -E answer.c -o rejected.i; then exit 1; fi
-          test ! -e rejected.i
+          test ! -e rejected-dumps
           if ticc --frontend=edg -Werror -c answer.c -o rejected.o; then exit 1; fi
           test ! -e rejected.o
           if ticc --frontend=native -c main.cc -o rejected.o; then exit 1; fi
