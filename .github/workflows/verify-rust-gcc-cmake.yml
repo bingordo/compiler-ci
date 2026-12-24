@@ -23,24 +23,21 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: compiler -> target
-      - name: Build native production compiler
+      - name: Build public native ticc
         shell: bash
         run: |
           set -euo pipefail
           sha="$(git -C compiler rev-parse HEAD)"
           echo "COMPILER_SHA=$sha" | tee -a "$GITHUB_STEP_SUMMARY"
-          timeout --signal=TERM --kill-after=10s 14m cargo build -p compiler --bin compiler --manifest-path compiler/Cargo.toml
+          timeout --signal=TERM --kill-after=10s 14m cargo build -p compiler --bin ticc --manifest-path compiler/Cargo.toml
       - name: Verify public ticc entry point and CMake integration
         shell: bash
         run: |
           set -euo pipefail
-          timeout --signal=TERM --kill-after=10s 14m cargo build -p compiler --bin ticc --manifest-path compiler/Cargo.toml
           ticc="$PWD/compiler/target/debug/ticc"
-          legacy="$PWD/compiler/target/debug/compiler"
           tc="$PWD/compiler/tools/cmake/typeid-gcc-adapter-toolchain.cmake"
           "$ticc" --version | grep -F 'ticc (TypeId Compiler Collection)'
           "$ticc" --help | grep -F 'Usage: ticc '
-          "$legacy" --gcc-driver --version | grep -F 'compiler-gcc experimental'
           d="$(mktemp -d)"
           trap 'rm -rf "$d"' EXIT
           cd "$d"
@@ -159,15 +156,13 @@ jobs:
           set -euo pipefail
           # Use Cargo's real dependency graph; the planner now shares C warning parsing.
           timeout --signal=TERM --kill-after=10s 8m cargo test -p compiler --bin compiler --manifest-path compiler/Cargo.toml gcc_driver_cases:: -- --nocapture
-      - name: Public ticc vs Python adapter and original CLI
+      - name: Public ticc object/assembly and independent GCC interoperability
         shell: bash
         run: |
           set -euo pipefail
           d="$(mktemp -d)"
           trap 'rm -rf "$d"' EXIT
-          compiler="$PWD/compiler/target/debug/compiler"
           ticc="$PWD/compiler/target/debug/ticc"
-          adapter="$PWD/compiler/tools/compiler-gcc.py"
           cd "$d"
           cat > hello.c <<'EOF'
           int helper(void);
@@ -182,12 +177,12 @@ jobs:
           test -s hello.s
           gcc hello.s helper.o -o rust-assembly
           ./rust-assembly
-          COMPILER_NATIVE_DRIVER="$compiler" python3 "$adapter" -c hello.c -o python.o
-          test -s python.o
-          "$compiler" hello.c --language mini-c --target x86_64 --emit obj -o native.o
-          test -s native.o
-          gcc native.o helper.o -o original-cli
-          ./original-cli
+          gcc -c hello.c -o gcc-main.o
+          gcc -c helper.c -o gcc-helper.o
+          gcc gcc-main.o helper.o -o gcc-main
+          ./gcc-main
+          gcc hello.o gcc-helper.o -o gcc-helper
+          ./gcc-helper
           "$ticc" -c hello.c -Werror -o warning-clean.o
           test -s warning-clean.o
           for rejected in '-O3' '-std=c17'; do
@@ -207,9 +202,7 @@ jobs:
           set -euo pipefail
           d="$(mktemp -d)"
           trap 'rm -rf "$d"' EXIT
-          compiler="$PWD/compiler/target/debug/compiler"
           ticc="$PWD/compiler/target/debug/ticc"
-          python_adapter="$PWD/compiler/tools/compiler-gcc.py"
           cd "$d"
           mkdir -p include
           printf '#define VALUE 42\n' > include/answer.h
@@ -228,14 +221,16 @@ jobs:
           grep -F 'rust.o:' rust.d
           gcc rust.o -o native
           ./native
-          COMPILER_NATIVE_DRIVER="$compiler" python3 "$python_adapter" \
-            -c -std=c11 -Iinclude -DBUILD_TAG=42 \
-            -MD -MF python.d -MT rust.o -MP main.c -o python.o
-          test -s python.d
-          sed -n '1,10p' rust.d
-          sed -n '1,10p' python.d
-          gcc python.o -o python
-          ./python
+          gcc -c -std=c11 -Iinclude -DBUILD_TAG=42 \
+            -MD -MF gcc.d -MT rust.o -MP main.c -o gcc.o
+          test -s gcc.d
+          for depfile in rust.d gcc.d; do
+            grep -F 'rust.o:' "$depfile"
+            grep -F 'include/answer.h' "$depfile"
+            grep -Fx 'include/answer.h:' "$depfile"
+          done
+          gcc gcc.o -o gcc-reference
+          ./gcc-reference
           # A failed native compilation must not replace an earlier depfile.
           printf 'sentinel\n' > failure.d
           printf 'int bad(void) { return missing_identifier; }\n' > bad.c
@@ -264,15 +259,13 @@ jobs:
             test "$?" -eq 1
           fi
           echo 'RUST_GCC_CPP_DEPFILE_PARITY=PASS' >> "$GITHUB_STEP_SUMMARY"
-      - name: Public ticc source/object linker order and Python differential
+      - name: Public ticc source/object linker order and GCC differential
         shell: bash
         run: |
           set -euo pipefail
           d="$(mktemp -d)"
           trap 'rm -rf "$d"' EXIT
-          compiler="$PWD/compiler/target/debug/compiler"
           ticc="$PWD/compiler/target/debug/ticc"
-          adapter="$PWD/compiler/tools/compiler-gcc.py"
           cd "$d"
           mkdir -p include
           printf '#define BASE 41\n' > include/answer.h
@@ -290,9 +283,8 @@ jobs:
           "$ticc" -std=c11 -Iinclude \
             -fno-inline main.c ext.o helper.c -lm -o rust-linked
           ./rust-linked
-          COMPILER_NATIVE_DRIVER="$compiler" python3 "$adapter" \
-            -std=c11 -Iinclude -fno-inline main.c ext.o helper.c -lm -o py-linked
-          ./py-linked
+          gcc -std=c11 -Iinclude -fno-inline main.c ext.o helper.c -lm -o gcc-linked
+          ./gcc-linked
           # Test successful object-only linking and a separate missing-main failure.
           "$ticc" -std=c11 -Iinclude -c main.c helper.c
           "$ticc" main.o ext.o helper.o -o objects-linked
@@ -317,14 +309,14 @@ jobs:
           fi
           test -s main.c
           echo 'RUST_GCC_NATIVE_HOST_LINK_PARITY=PASS' >> "$GITHUB_STEP_SUMMARY"
-      - name: Public ticc -E and legacy identity probe parity
+      - name: Public ticc -E and truthful probe parity
         shell: bash
         run: |
           set -euo pipefail
-          c="$PWD/compiler/target/debug/compiler"
-          py="$PWD/compiler/tools/compiler-gcc.py"
-          test "$("$c" --gcc-driver --version)" = "$(python3 "$py" --version)"
           ticc="$PWD/compiler/target/debug/ticc"
+          "$ticc" --version | grep -F 'ticc (TypeId Compiler Collection)'
+          "$ticc" --help | grep -F 'Usage: ticc '
+          test "$("$ticc" -print-sysroot)" = "$(gcc -print-sysroot)"
           d="$(mktemp -d)"
           trap 'rm -rf "$d"' EXIT
           cd "$d"
@@ -335,8 +327,8 @@ jobs:
           int main(void) { return RESULT == 42 ? 0 : 1; }
           EOF
           "$ticc" -E -std=c11 -I inc source.c -o rust.i
-          python3 "$py" -E -std=c11 -I inc source.c -o python.i
-          cmp rust.i python.i
+          gcc -E -std=c11 -I inc source.c -o gcc.i
+          cmp rust.i gcc.i
           "$ticc" -xc -c source.c -Iinc -o native.o
           gcc native.o -o program
           ./program
