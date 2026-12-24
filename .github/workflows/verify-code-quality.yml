@@ -14,12 +14,12 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
         with:
           repository: bingordo/compiler
-          ref: ${{ inputs.source_ref || '2c7cacd17f83c25f696f8084f369be5d11f8893f' }}
+          ref: ${{ inputs.source_ref || '4046667db5ed3ceb6c6290c47ac78e337fc28e56' }}
           path: compiler
           ssh-key: ${{ secrets.CI_KEY }}
           persist-credentials: false
@@ -42,6 +42,12 @@ jobs:
           set -euo pipefail
           sed -i 's|ssh://git@github.com/bingordo/mini-c.git|https://github.com/bingordo/mini-c.git|g' compiler/tools/mini-c-driver/Cargo.toml
           cargo build --manifest-path compiler/tools/mini-c-driver/Cargo.toml -p compiler-mini-c --bin compiler-mini-c
+      - name: Run exact physical range regression
+        run: |
+          set -euo pipefail
+          # Keep the core crate build independent of the standalone Mini-C driver.
+          CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 cargo test --manifest-path compiler/Cargo.toml -p compiler-backend-x86 --lib verified_dwarf_ranges_end_before_unannotated_machine_code | tee "$RUNNER_TEMP/range-test.log"
+          grep -F 'verified_dwarf_ranges_end_before_unannotated_machine_code ... ok' "$RUNNER_TEMP/range-test.log"
       - name: Run focused driver line-table regressions
         run: |
           set -euo pipefail
@@ -104,6 +110,21 @@ jobs:
           cat "$d/corpus/corpus.json"
           find "$d/corpus" -name run.log -print -exec cat {} ';'
           exit "$status"
+      - name: Collect pinned rustfmt patch for candidate
+        if: always()
+        working-directory: compiler
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/quality"
+          rustup toolchain install nightly-2026-12-01 --profile minimal --component rustfmt
+          rustup run nightly-2026-12-01 rustfmt --edition 2021 --unstable-features --skip-children -- \
+            crates/backend-x86/src/machine_typeid.rs crates/backend-x86/src/physical_provenance.rs \
+            crates/backend-x86/src/typeid_dwarf.rs crates/backend-x86/src/binary.rs \
+            crates/backend-x86/tests/unit/physical_origin_handoff.rs crates/backend/src/native_integer.rs \
+            crates/backend/src/dwarf_line.rs tools/mini-c-driver/src/lib.rs tools/mini-c-driver/src/main.rs \
+            tools/mini-c-driver/src/source_debug.rs tools/mini-c-driver/tests/unit/checked_source_debug.rs
+          git diff --binary -- '*.rs' > "$RUNNER_TEMP/quality/rustfmt.patch"
+          git diff --stat -- '*.rs'
       - uses: actions/upload-artifact@v4
         if: always()
         with:
