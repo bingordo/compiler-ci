@@ -14,26 +14,70 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: bingordo/compiler
-          ref: main
-          fetch-depth: 0
+          ref: ffc6f2ee10a3901a999e39800e95ee2f53384cb5
+          fetch-depth: 1
           ssh-key: ${{ secrets.CI_KEY }}
           persist-credentials: true
           path: compiler
-      - name: Generate report using repository merge helper
+      - name: Resolve the two reviewed driver conflicts
         working-directory: compiler
         run: |
           set -euo pipefail
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git fetch origin main debug/4155-production-line-observer-20261222
-          git cat-file -e ffc6f2ee10a3901a999e39800e95ee2f53384cb5^{commit}
-          git cat-file -e 2c7cacd17f83c25f696f8084f369be5d11f8893f^{commit}
-          bash tools/merge-helper.sh ffc6f2ee10a3901a999e39800e95ee2f53384cb5 2c7cacd17f83c25f696f8084f369be5d11f8893f "$RUNNER_TEMP/4155-merge-report"
-      - name: Display result and conflict paths
-        if: always()
-        run: |
+          git fetch --no-tags --unshallow origin main debug/4155-production-line-observer-20261222
+          git checkout --detach ffc6f2ee10a3901a999e39800e95ee2f53384cb5
+          git -c core.hooksPath=/dev/null -c rerere.enabled=false merge --no-commit --no-ff 2c7cacd17f83c25f696f8084f369be5d11f8893f || true
           d="$RUNNER_TEMP/4155-merge-report"
-          cat "$d/result.txt" "$d/stat.txt" "$d/unmerged.txt" "$d/conflicts.diff" 2>/dev/null || true
+          mkdir -p "$d"
+          git ls-files -u | tee "$d/unmerged.txt"
+          expected=$(printf '%s\n' tools/mini-c-driver/src/lib.rs tools/mini-c-driver/src/main.rs)
+          test "$(git diff --name-only --diff-filter=U | sort)" = "$expected"
+          test "$(git rev-parse :1:tools/mini-c-driver/src/lib.rs)" = 3f316430bd866776180614f25cadb413d81f4b52
+          test "$(git rev-parse :2:tools/mini-c-driver/src/lib.rs)" = 67ecc0e1dfd5a13696f4236401f120230d53ff31
+          test "$(git rev-parse :3:tools/mini-c-driver/src/lib.rs)" = dfda7d0e7e254c344dde915f363ca161e42b3258
+          test "$(git rev-parse :1:tools/mini-c-driver/src/main.rs)" = 6a3fa1acb977c17e4068bc76f1eb48cdc2848e3c
+          test "$(git rev-parse :2:tools/mini-c-driver/src/main.rs)" = 6c9256084c51a2c13f4e978fcabc415f19df0fc6
+          test "$(git rev-parse :3:tools/mini-c-driver/src/main.rs)" = e119be31b793a6d39f17350a8c24a431cc412e27
+          # Preserve current main's GC options, pragma detection, and new module declarations.
+          # The feature's only semantic edits in these two paths are the debug
+          # API re-export and passing the resolved target through that API.
+          git show :2:tools/mini-c-driver/src/lib.rs > tools/mini-c-driver/src/lib.rs
+          git show :2:tools/mini-c-driver/src/main.rs > tools/mini-c-driver/src/main.rs
+          python3 - <<'PY'
+          from pathlib import Path
+          def replace_once(text, old, new):
+              assert text.count(old) == 1, old
+              return text.replace(old, new)
+          lib = Path("tools/mini-c-driver/src/lib.rs")
+          lib.write_text(replace_once(lib.read_text(),
+              "pub use source_debug::compile_native_typeid_optimized_line_tables_from_path;\npub use source_debug::lower_source_native_typeid_with_locations;",
+              "pub use source_debug::lower_source_native_typeid_with_locations;\npub use source_debug::{\n    compile_native_typeid_optimized_line_tables_from_path,\n    compile_native_typeid_optimized_line_tables_from_path_with_target_config,\n};"))
+          cli = Path("tools/mini-c-driver/src/main.rs")
+          text = cli.read_text()
+          start = text.index("    let bytes = if line_tables_only {")
+          end = text.index("    } else if checked_debug_lines {", start)
+          path = text[start:end]
+          path = replace_once(path, "        let mut report =",
+              "        compiler_mini_c::target_support::append_x86_feature_preprocessor_args(\n            &mut cpp_args,\n            resolved_x86_features,\n        );\n        let mut report =")
+          path = replace_once(path,
+              "compiler_mini_c::compile_native_typeid_optimized_line_tables_from_path(",
+              "compiler_mini_c::compile_native_typeid_optimized_line_tables_from_path_with_target_config(")
+          path = replace_once(path, "            Some(&mut context),\n",
+              "            Some(&mut context),\n            Some(&target_config),\n")
+          cli.write_text(text[:start] + path + text[end:])
+          PY
+          git add tools/mini-c-driver/src/lib.rs tools/mini-c-driver/src/main.rs
+          test -z "$(git ls-files -u)"
+          git diff --cached --check
+          git diff --cached --stat | tee "$d/stat.txt"
+          git diff --cached --binary ffc6f2ee10a3901a999e39800e95ee2f53384cb5 > "$d/merged.patch"
+          tree=$(git write-tree)
+          printf 'clean\ntree=%s\n' "$tree" | tee "$d/result.txt"
+          git ls-tree -r "$tree" > "$d/tree.txt"
+          commit=$(printf '%s\n' 'Integrate #5969 with current main, preserve GC and source driver changes' | git commit-tree "$tree" -p ffc6f2ee10a3901a999e39800e95ee2f53384cb5 -p 2c7cacd17f83c25f696f8084f369be5d11f8893f)
+          echo "candidate=$commit" | tee "$d/candidate.txt"
+          git push origin "$commit:refs/heads/integration/4155-main-ffc6f2ee"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
