@@ -33,10 +33,14 @@ jobs:
       - name: Test x86 scalar return affinity
         run: cargo test --manifest-path compiler/Cargo.toml -p compiler-backend-x86 --lib scalar_return_affinity_respects_reserved_rax_and_other_returns -- --nocapture
       - name: Build production compiler
+        env:
+          REQUESTED_COMPILER_SHA: ${{ inputs.compiler_sha }}
         run: |
           set -euo pipefail
           echo "COMPILER_SHA=$(git -C compiler rev-parse HEAD)" | tee -a "$GITHUB_STEP_SUMMARY"
-          cargo build -p compiler --bin compiler --manifest-path compiler/Cargo.toml
+          # Historical explicit pins may predate the public driver or its IR
+          # dump extension. Never fall back to the legacy CLI on current main.
+          if grep -Eq '^name = "ticc"
       - name: Compile hello world and capture x86 assembly
         run: |
           set -euo pipefail
@@ -48,10 +52,24 @@ jobs:
               return 0;
           }
           EOF
-          c="$PWD/compiler/target/debug/compiler"
-          "$c" --gcc-driver -S -g0 artifacts/hello.c -o artifacts/ours.s
+          if [[ "$PUBLIC_TICC" == 1 ]]; then
+            c="$PWD/compiler/target/debug/ticc"
+            gcc_driver=("$c")
+          else
+            c="$PWD/compiler/target/debug/compiler"
+            gcc_driver=("$c" --gcc-driver)
+          fi
+          dump_ir() {
+            local source="$1" dump="$2" output="$3"
+            if [[ "$PUBLIC_TICC" == 1 ]]; then
+              "$c" -S "$source" --target x86_64 --dump-ir "$dump" --dump-ir-format text -o "$output"
+            else
+              "$c" "$source" --language mini-c --target x86_64 --emit asm --dump-ir "$dump" --dump-ir-format text -o "$output"
+            fi
+          }
+          "${gcc_driver[@]}" -S -g0 artifacts/hello.c -o artifacts/ours.s
           gcc -O2 -fno-asynchronous-unwind-tables -S artifacts/hello.c -o artifacts/gcc.s
-          "$c" --gcc-driver -c -g0 artifacts/hello.c -o artifacts/ours.o
+          "${gcc_driver[@]}" -c -g0 artifacts/hello.c -o artifacts/ours.o
           gcc artifacts/ours.o -o artifacts/ours
           artifacts/ours > artifacts/output.txt
           test "$(cat artifacts/output.txt)" = "Hello, world!"
@@ -81,10 +99,12 @@ jobs:
           # Capture production TypeId input and every optimizer stage; never
           # infer a frontend/optimizer defect from final assembly alone.
           mkdir -p artifacts/ir-baseline artifacts/ir-hello
-          "$c" artifacts/kernels/baseline.c --language mini-c --target x86_64 --emit asm --dump-ir artifacts/ir-baseline --dump-ir-format text -o artifacts/kernels/ours.s
-          "$c" artifacts/hello.c --language mini-c --target x86_64 --emit asm --dump-ir artifacts/ir-hello --dump-ir-format text -o artifacts/hello-dumped.s
+          dump_ir artifacts/kernels/baseline.c artifacts/ir-baseline artifacts/kernels/ours.s
+          dump_ir artifacts/hello.c artifacts/ir-hello artifacts/hello-dumped.s
           find artifacts/ir-baseline artifacts/ir-hello -type f | sort > artifacts/ir-manifest.txt
           # Fail the diagnostic when private parameter homes survive the optimizer.
+          test -s artifacts/ir-baseline/022_output.ir
+          test -s artifacts/ir-hello/022_output.ir
           if grep -q 'store.ptr64' artifacts/ir-baseline/022_output.ir; then
             echo 'Dead pointer homes remain in final optimized IR' >&2
             exit 1
@@ -92,7 +112,7 @@ jobs:
           gcc -O2 -fno-asynchronous-unwind-tables -S artifacts/kernels/baseline.c -o artifacts/kernels/gcc.s
           diff -u artifacts/kernels/gcc.s artifacts/kernels/ours.s > artifacts/kernels/gcc-vs-ours.diff || true
 
-          "$c" --gcc-driver -c -g0 artifacts/kernels/baseline.c -o artifacts/kernels/ours.o
+          "${gcc_driver[@]}" -c -g0 artifacts/kernels/baseline.c -o artifacts/kernels/ours.o
           gcc -O2 -c artifacts/kernels/baseline.c -o artifacts/kernels/gcc.o
           objdump -drwC -Mintel artifacts/kernels/ours.o > artifacts/kernels/ours.objdump
           objdump -drwC -Mintel artifacts/kernels/gcc.o > artifacts/kernels/gcc.objdump
@@ -141,7 +161,157 @@ jobs:
               strlen_like) printf '%s\n' 'unsigned f(const char *s) { const char *p=s; while (*p) ++p; return (unsigned)(p-s); }' ;;
               memcpy_like) printf '%s\n' 'void *f(void *d,const void *s,unsigned n){unsigned char *dd=d;const unsigned char *ss=s;while(n--)*dd++=*ss++;return d;}' ;;
             esac > "artifacts/kernels/$k.c"
-            if "$c" --gcc-driver -S -g0 "artifacts/kernels/$k.c" -o "artifacts/kernels/$k.ours.s" 2>"artifacts/kernels/$k.stderr"; then
+            if "${gcc_driver[@]}" -S -g0 "artifacts/kernels/$k.c" -o "artifacts/kernels/$k.ours.s" 2>"artifacts/kernels/$k.stderr"; then
+              echo "$k=SUPPORTED" >> artifacts/kernels/status.txt
+            else
+              echo "$k=UNSUPPORTED_FRONTEND" >> artifacts/kernels/status.txt
+            fi
+            gcc -O2 -fno-asynchronous-unwind-tables -S "artifacts/kernels/$k.c" -o "artifacts/kernels/$k.gcc.s"
+          done
+          {
+            echo '## Our assembly'
+            echo '~~~asm'
+            cat artifacts/ours.s
+            echo '~~~'
+            echo '## GCC -O2 assembly'
+            echo '~~~asm'
+            cat artifacts/gcc.s
+            echo '~~~'
+            echo '## Object disassembly: ours'
+            echo '~~~'
+            cat artifacts/ours.objdump
+            echo '~~~'
+            echo '## Object disassembly: GCC'
+            echo '~~~'
+            cat artifacts/gcc.objdump
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: x86-hello-codegen
+          path: artifacts/
+ compiler/crates/driver/Cargo.toml; then
+            cargo build -p compiler --bin ticc --manifest-path compiler/Cargo.toml
+            help="$(compiler/target/debug/ticc --help)"
+            if [[ "$help" == *"--dump-ir DIR"* ]]; then
+              echo "PUBLIC_TICC=1" >> "$GITHUB_ENV"
+              echo "DIAGNOSTIC_DRIVER=ticc" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+          if [[ -z "$REQUESTED_COMPILER_SHA" || "$REQUESTED_COMPILER_SHA" == main ]]; then
+            echo 'Current main must provide public ticc with IR dump support' >&2
+            exit 1
+          fi
+          cargo build -p compiler --bin compiler --manifest-path compiler/Cargo.toml
+          echo "PUBLIC_TICC=0" >> "$GITHUB_ENV"
+          echo "DIAGNOSTIC_DRIVER=legacy (explicit historical revision)" >> "$GITHUB_STEP_SUMMARY"
+      - name: Compile hello world and capture x86 assembly
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          cat > artifacts/hello.c <<'EOF'
+          int puts(const char *);
+          int main(void) {
+              puts("Hello, world!");
+              return 0;
+          }
+          EOF
+          c="$PWD/compiler/target/debug/compiler"
+          "${gcc_driver[@]}" -S -g0 artifacts/hello.c -o artifacts/ours.s
+          gcc -O2 -fno-asynchronous-unwind-tables -S artifacts/hello.c -o artifacts/gcc.s
+          "${gcc_driver[@]}" -c -g0 artifacts/hello.c -o artifacts/ours.o
+          gcc artifacts/ours.o -o artifacts/ours
+          artifacts/ours > artifacts/output.txt
+          test "$(cat artifacts/output.txt)" = "Hello, world!"
+          objdump -drwC -Mintel artifacts/ours.o > artifacts/ours.objdump
+          gcc -O2 -c artifacts/hello.c -o artifacts/gcc.o
+          objdump -drwC -Mintel artifacts/gcc.o > artifacts/gcc.objdump
+          mkdir -p artifacts/kernels
+          cat > artifacts/kernels/scalar.c <<'EOF'
+          int ret0(void) { return 0; }
+          int identity(int x) { return x; }
+          int add(int a, int b) { return a + b; }
+          int load(const int *p) { return *p; }
+          void store(int *p, int x) { *p = x; }
+          int call1(int (*f)(int), int x) { return f(x); }
+          unsigned strlen_like(const char *s) { const char *p=s; while (*p) ++p; return (unsigned)(p-s); }
+          void *memcpy_like(void *d, const void *s, unsigned n) { unsigned char *dd=d; const unsigned char *ss=s; while(n--) *dd++=*ss++; return d; }
+          EOF
+          # Keep the baseline TU within the currently supported checked-C subset.
+          cat > artifacts/kernels/baseline.c <<'EOF'
+          int ret0(void) { return 0; }
+          int identity(int x) { return x; }
+          int add(int a, int b) { return a + b; }
+          int load(const int *p) { return *p; }
+          void store(int *p, int x) { *p = x; }
+          int call1(int (*f)(int), int x) { return f(x); }
+          EOF
+          # Capture production TypeId input and every optimizer stage; never
+          # infer a frontend/optimizer defect from final assembly alone.
+          mkdir -p artifacts/ir-baseline artifacts/ir-hello
+          "$c" artifacts/kernels/baseline.c --language mini-c --target x86_64 --emit asm --dump-ir artifacts/ir-baseline --dump-ir-format text -o artifacts/kernels/ours.s
+          "$c" artifacts/hello.c --language mini-c --target x86_64 --emit asm --dump-ir artifacts/ir-hello --dump-ir-format text -o artifacts/hello-dumped.s
+          find artifacts/ir-baseline artifacts/ir-hello -type f | sort > artifacts/ir-manifest.txt
+          # Fail the diagnostic when private parameter homes survive the optimizer.
+          if grep -q 'store.ptr64' artifacts/ir-baseline/022_output.ir; then
+            echo 'Dead pointer homes remain in final optimized IR' >&2
+            exit 1
+          fi
+          gcc -O2 -fno-asynchronous-unwind-tables -S artifacts/kernels/baseline.c -o artifacts/kernels/gcc.s
+          diff -u artifacts/kernels/gcc.s artifacts/kernels/ours.s > artifacts/kernels/gcc-vs-ours.diff || true
+
+          "${gcc_driver[@]}" -c -g0 artifacts/kernels/baseline.c -o artifacts/kernels/ours.o
+          gcc -O2 -c artifacts/kernels/baseline.c -o artifacts/kernels/gcc.o
+          objdump -drwC -Mintel artifacts/kernels/ours.o > artifacts/kernels/ours.objdump
+          objdump -drwC -Mintel artifacts/kernels/gcc.o > artifacts/kernels/gcc.objdump
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          def sizes(path):
+              out = {}
+              name = None
+              for line in Path(path).read_text().splitlines():
+                  m = re.match(r'^([0-9a-fA-F]+) <([^>]+)>:$', line)
+                  if m:
+                      name = m.group(2)
+                      out.setdefault(name, 0)
+                      continue
+                  m = re.match(r'^\s*[0-9a-fA-F]+:\s+((?:[0-9a-fA-F]{2}\s+)+)\s', line)
+                  if name and m:
+                      out[name] += len(m.group(1).split())
+              return out
+          ours = sizes('artifacts/kernels/ours.objdump')
+          gcc = sizes('artifacts/kernels/gcc.objdump')
+          expected = {'ret0', 'identity', 'add', 'load', 'store', 'call1'}
+          for label, symbols in [('compiler', ours), ('gcc', gcc)]:
+              missing = expected - symbols.keys()
+              if missing:
+                  raise SystemExit(f'{label} objdump missing expected functions: {sorted(missing)}')
+              zero = {name for name in expected if symbols[name] == 0}
+              if zero:
+                  raise SystemExit(f'{label} objdump counted zero instruction bytes: {sorted(zero)}')
+          lines = ['function,ours_bytes,gcc_bytes,delta_bytes']
+          for name in sorted(ours.keys() & gcc.keys()):
+              lines.append(f'{name},{ours[name]},{gcc[name]},{ours[name]-gcc[name]}')
+          Path('artifacts/kernels/code-size.csv').write_text('\n'.join(lines)+'\n')
+          with open(__import__('os').environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
+              summary.write('## Tiny-kernel code size (machine-code bytes)\n\n')
+              summary.write('| Function | Ours | GCC -O2 | Delta |\n|---|---:|---:|---:|\n')
+              for line in lines[1:]:
+                  name, a, b, delta = line.split(',')
+                  summary.write(f'| {name} | {a} | {b} | {delta} |\n')
+          PY
+
+          # Probe musl-shaped loops separately. Rejection is recorded, not allowed
+          # to suppress the supported-kernel artifacts.
+          for k in strlen_like memcpy_like; do
+            case "$k" in
+              strlen_like) printf '%s\n' 'unsigned f(const char *s) { const char *p=s; while (*p) ++p; return (unsigned)(p-s); }' ;;
+              memcpy_like) printf '%s\n' 'void *f(void *d,const void *s,unsigned n){unsigned char *dd=d;const unsigned char *ss=s;while(n--)*dd++=*ss++;return d;}' ;;
+            esac > "artifacts/kernels/$k.c"
+            if "${gcc_driver[@]}" -S -g0 "artifacts/kernels/$k.c" -o "artifacts/kernels/$k.ours.s" 2>"artifacts/kernels/$k.stderr"; then
               echo "$k=SUPPORTED" >> artifacts/kernels/status.txt
             else
               echo "$k=UNSUPPORTED_FRONTEND" >> artifacts/kernels/status.txt
