@@ -121,18 +121,27 @@ jobs:
           members = ["crates/ir", "crates/opt", "crates/backend", "crates/backend-x86"]
           exclude = ["crates/ir-macros", "crates/backend-aarch64"]
           EOF
+          # Cargo auto-enrolls in-tree path dependencies. Include the shared
+          # target crate explicitly on revisions that contain it; older
+          # exact-source replays retain their original four-package scope.
+          if [[ -f compiler/crates/target/Cargo.toml ]]; then
+            sed -i '/^members = /s/\]$/, "crates\/target"]/' compiler/Cargo.toml
+          fi
           rm -f compiler/Cargo.lock
-      - name: Verify exact four-package runner plan
+      - name: Verify exact core package runner plan
         working-directory: compiler
         run: |
           python3 - <<'PY'
           import json, subprocess
+          from pathlib import Path
           metadata = json.loads(subprocess.check_output(
               ["cargo", "metadata", "--no-deps", "--format-version", "1"]))
           members = set(metadata["workspace_members"])
           actual = {p["name"] for p in metadata["packages"] if p["id"] in members}
           expected = {"compiler-ir", "compiler-opt", "compiler-backend", "compiler-backend-x86"}
-          assert actual == expected, "Core package scope changed; review the explicit test selection"
+          if Path("crates/target/Cargo.toml").is_file():
+              expected.add("compiler-target")
+          assert actual == expected, f"Core package scope changed: expected {sorted(expected)}, got {sorted(actual)}"
           PY
           python3 - <<'PY'
           import subprocess
@@ -146,7 +155,7 @@ jobs:
               ["cargo-build", "cargo", "test", "--workspace", "--no-fail-fast", "--no-run"],
               ["cargo-tests", "cargo", "test", "--workspace", "--no-fail-fast"],
           ], "Expected one ordinary workspace build and test invocation"
-          print("Four-package runner plan verified")
+          print("Core package runner plan verified")
           PY
       - uses: Swatinem/rust-cache@v2
         if: github.event_name != 'pull_request'
@@ -168,7 +177,7 @@ jobs:
       - name: Verify core and x86 backend
         if: github.event_name != 'pull_request'
         working-directory: compiler
-        # The workspace above contains exactly the four previously selected crates.
+        # The workspace above contains only the explicitly selected core crates.
         run: python3 tools/regression.py --profile workspace --suite cargo-tests --no-isolate-build-failures --output target/regression-core
       - name: Emit Rust compiler diagnostics when core validation fails
         if: failure() && github.event_name != 'pull_request'
