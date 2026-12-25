@@ -31,12 +31,38 @@ jobs:
       - name: Regression test dead pointer parameter home (diagnostic)
         run: cargo test --manifest-path compiler/Cargo.toml -p compiler-opt --lib dead_generic_pointer_home_with_independent_dereference -- --nocapture
       - name: Test x86 scalar return affinity
-        run: cargo test --manifest-path compiler/Cargo.toml -p compiler-backend-x86 --lib scalar_return_affinity_respects_reserved_rax_and_other_returns -- --nocapture
+        env:
+          REQUESTED_COMPILER_SHA: ${{ inputs.compiler_sha }}
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path compiler/Cargo.toml -p compiler-backend-x86 --lib scalar_return_affinity -- --nocapture | tee "$RUNNER_TEMP/scalar-return-affinity.log"
+          if [[ -z "$REQUESTED_COMPILER_SHA" || "$REQUESTED_COMPILER_SHA" == main ]]; then
+            grep -Eq 'test result: ok[.] [1-9][0-9]* passed; 0 failed' "$RUNNER_TEMP/scalar-return-affinity.log"
+          fi
       - name: Build production compiler
+        env:
+          REQUESTED_COMPILER_SHA: ${{ inputs.compiler_sha }}
         run: |
           set -euo pipefail
           echo "COMPILER_SHA=$(git -C compiler rev-parse HEAD)" | tee -a "$GITHUB_STEP_SUMMARY"
+          # Historical explicit pins may predate the public driver or its IR
+          # dump extension. Never fall back to the legacy CLI on current main.
+          if grep -Eq '^name = "ticc"$' compiler/crates/driver/Cargo.toml; then
+            cargo build -p compiler --bin ticc --manifest-path compiler/Cargo.toml
+            help="$(compiler/target/debug/ticc --help)"
+            if [[ "$help" == *"--dump-ir DIR"* ]]; then
+              echo "PUBLIC_TICC=1" >> "$GITHUB_ENV"
+              echo "DIAGNOSTIC_DRIVER=ticc" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+          if [[ -z "$REQUESTED_COMPILER_SHA" || "$REQUESTED_COMPILER_SHA" == main ]]; then
+            echo 'Current main must provide public ticc with IR dump support' >&2
+            exit 1
+          fi
           cargo build -p compiler --bin compiler --manifest-path compiler/Cargo.toml
+          echo "PUBLIC_TICC=0" >> "$GITHUB_ENV"
+          echo "DIAGNOSTIC_DRIVER=legacy (explicit historical revision)" >> "$GITHUB_STEP_SUMMARY"
       - name: Compile hello world and capture x86 assembly
         run: |
           set -euo pipefail
@@ -48,10 +74,24 @@ jobs:
               return 0;
           }
           EOF
-          c="$PWD/compiler/target/debug/compiler"
-          "$c" --gcc-driver -S -g0 artifacts/hello.c -o artifacts/ours.s
+          if [[ "$PUBLIC_TICC" == 1 ]]; then
+            c="$PWD/compiler/target/debug/ticc"
+            gcc_driver=("$c")
+          else
+            c="$PWD/compiler/target/debug/compiler"
+            gcc_driver=("$c" --gcc-driver)
+          fi
+          dump_ir() {
+            local source="$1" dump="$2" output="$3"
+            if [[ "$PUBLIC_TICC" == 1 ]]; then
+              "$c" -S "$source" --target x86_64 --dump-ir "$dump" --dump-ir-format text -o "$output"
+            else
+              "$c" "$source" --language mini-c --target x86_64 --emit asm --dump-ir "$dump" --dump-ir-format text -o "$output"
+            fi
+          }
+          "${gcc_driver[@]}" -S -g0 artifacts/hello.c -o artifacts/ours.s
           gcc -O2 -fno-asynchronous-unwind-tables -S artifacts/hello.c -o artifacts/gcc.s
-          "$c" --gcc-driver -c -g0 artifacts/hello.c -o artifacts/ours.o
+          "${gcc_driver[@]}" -c -g0 artifacts/hello.c -o artifacts/ours.o
           gcc artifacts/ours.o -o artifacts/ours
           artifacts/ours > artifacts/output.txt
           test "$(cat artifacts/output.txt)" = "Hello, world!"
@@ -81,10 +121,12 @@ jobs:
           # Capture production TypeId input and every optimizer stage; never
           # infer a frontend/optimizer defect from final assembly alone.
           mkdir -p artifacts/ir-baseline artifacts/ir-hello
-          "$c" artifacts/kernels/baseline.c --language mini-c --target x86_64 --emit asm --dump-ir artifacts/ir-baseline --dump-ir-format text -o artifacts/kernels/ours.s
-          "$c" artifacts/hello.c --language mini-c --target x86_64 --emit asm --dump-ir artifacts/ir-hello --dump-ir-format text -o artifacts/hello-dumped.s
+          dump_ir artifacts/kernels/baseline.c artifacts/ir-baseline artifacts/kernels/ours.s
+          dump_ir artifacts/hello.c artifacts/ir-hello artifacts/hello-dumped.s
           find artifacts/ir-baseline artifacts/ir-hello -type f | sort > artifacts/ir-manifest.txt
           # Fail the diagnostic when private parameter homes survive the optimizer.
+          test -s artifacts/ir-baseline/022_output.ir
+          test -s artifacts/ir-hello/022_output.ir
           if grep -q 'store.ptr64' artifacts/ir-baseline/022_output.ir; then
             echo 'Dead pointer homes remain in final optimized IR' >&2
             exit 1
@@ -92,7 +134,7 @@ jobs:
           gcc -O2 -fno-asynchronous-unwind-tables -S artifacts/kernels/baseline.c -o artifacts/kernels/gcc.s
           diff -u artifacts/kernels/gcc.s artifacts/kernels/ours.s > artifacts/kernels/gcc-vs-ours.diff || true
 
-          "$c" --gcc-driver -c -g0 artifacts/kernels/baseline.c -o artifacts/kernels/ours.o
+          "${gcc_driver[@]}" -c -g0 artifacts/kernels/baseline.c -o artifacts/kernels/ours.o
           gcc -O2 -c artifacts/kernels/baseline.c -o artifacts/kernels/gcc.o
           objdump -drwC -Mintel artifacts/kernels/ours.o > artifacts/kernels/ours.objdump
           objdump -drwC -Mintel artifacts/kernels/gcc.o > artifacts/kernels/gcc.objdump
@@ -141,7 +183,7 @@ jobs:
               strlen_like) printf '%s\n' 'unsigned f(const char *s) { const char *p=s; while (*p) ++p; return (unsigned)(p-s); }' ;;
               memcpy_like) printf '%s\n' 'void *f(void *d,const void *s,unsigned n){unsigned char *dd=d;const unsigned char *ss=s;while(n--)*dd++=*ss++;return d;}' ;;
             esac > "artifacts/kernels/$k.c"
-            if "$c" --gcc-driver -S -g0 "artifacts/kernels/$k.c" -o "artifacts/kernels/$k.ours.s" 2>"artifacts/kernels/$k.stderr"; then
+            if "${gcc_driver[@]}" -S -g0 "artifacts/kernels/$k.c" -o "artifacts/kernels/$k.ours.s" 2>"artifacts/kernels/$k.stderr"; then
               echo "$k=SUPPORTED" >> artifacts/kernels/status.txt
             else
               echo "$k=UNSUPPORTED_FRONTEND" >> artifacts/kernels/status.txt
