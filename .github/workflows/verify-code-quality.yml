@@ -6,8 +6,7 @@ on:
         description: Compiler source revision
         type: string
         default: main
-  push:
-    branches: [main]
+  pull_request:
     paths: ['.github/workflows/verify-code-quality.yml']
 permissions:
   contents: read
@@ -15,12 +14,12 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
         with:
           repository: bingordo/compiler
-          ref: ${{ inputs.source_ref || '75770d390714e50207498004724fcc1054a16e63' }}
+          ref: ${{ inputs.source_ref || 'e4952832d15048e1e0a83f02a31666fcaa612715' }}
           path: compiler
           ssh-key: ${{ secrets.CI_KEY }}
           persist-credentials: false
@@ -43,6 +42,35 @@ jobs:
           set -euo pipefail
           sed -i 's|ssh://git@github.com/bingordo/mini-c.git|https://github.com/bingordo/mini-c.git|g' compiler/tools/mini-c-driver/Cargo.toml
           cargo build --manifest-path compiler/tools/mini-c-driver/Cargo.toml -p compiler-mini-c --bin compiler-mini-c
+      - name: Run exact physical range regression
+        run: |
+          set -euo pipefail
+          # Mirror compiler core.yml's credential-independent workspace.
+          cp compiler/Cargo.toml "$RUNNER_TEMP/compiler-workspace.toml"
+          trap 'cp "$RUNNER_TEMP/compiler-workspace.toml" compiler/Cargo.toml' EXIT
+          sed -i 's|, "crates/driver"||' compiler/Cargo.toml
+          CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 cargo test --manifest-path compiler/Cargo.toml -p compiler-backend-x86 --lib physical_provenance::tests | tee "$RUNNER_TEMP/range-test.log"
+          grep -F 'verified_dwarf_ranges_end_before_unannotated_machine_code ... ok' "$RUNNER_TEMP/range-test.log"
+          grep -F 'fenced_read_identity_requires_unique_complete_pair ... ok' "$RUNNER_TEMP/range-test.log"
+      - name: Run focused driver line-table regressions
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path compiler/tools/mini-c-driver/Cargo.toml -p compiler-mini-c --lib source_debug::tests | tee "$RUNNER_TEMP/checked-source-tests.log"
+          grep -F 'test source_debug::tests::optimized_array_search_uses_production_selection ... ok' "$RUNNER_TEMP/checked-source-tests.log"
+          grep -F 'test source_debug::tests::optimized_line_tables_attribute_direct_memory_loads ... ok' "$RUNNER_TEMP/checked-source-tests.log"
+          grep -F 'test source_debug::tests::optimized_line_tables_attribute_wide_volatile_load ... ok' "$RUNNER_TEMP/checked-source-tests.log"
+          grep -F 'test source_debug::tests::optimized_line_tables_without_verified_rows_emit_ordinary_object ... ok' "$RUNNER_TEMP/checked-source-tests.log"
+      - name: Verify line-only CLI succeeds without source rows
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/quality"
+          mkdir -p "$d"
+          driver="$PWD/compiler/tools/mini-c-driver/target/debug/compiler-mini-c"
+          printf '%s\n' 'int f(int x) { return x; }' > "$d/no-rows.c"
+          "$driver" "$d/no-rows.c" --emit obj -o "$d/no-rows-plain.o"
+          "$driver" "$d/no-rows.c" -gline-tables-only --emit obj -o "$d/no-rows-debug.o"
+          cmp "$d/no-rows-plain.o" "$d/no-rows-debug.o"
+
       - name: Compare unoptimized source attribution
         run: |
           set -euo pipefail
@@ -66,6 +94,22 @@ jobs:
           python3 compiler/tools/code-quality/compare.py "$d/kernel.c" --output "$d/optimized" \
             --reference 'gcc -O2 -fcf-protection=none -g -c {src} -o {out}' \
             --candidate "$driver {src} -gline-tables-only --emit obj -o {out}"
+      - name: Verify array-search text and unwind parity
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/quality"
+          driver="$PWD/compiler/tools/mini-c-driver/target/debug/compiler-mini-c"
+          printf '%s\n' 'int find(int *p,int n,int v) {' ' for(int i=0;i<n;++i) if(p[i]==v)return i;' ' return -1;' '}' > "$d/find-parity.c"
+          "$driver" "$d/find-parity.c" --emit obj -o "$d/find-plain.o"
+          "$driver" "$d/find-parity.c" -gline-tables-only --emit obj -o "$d/find-debug.o"
+          for section in .text .eh_frame; do
+            objcopy --dump-section "$section=$d/find-plain$section" "$d/find-plain.o"
+            objcopy --dump-section "$section=$d/find-debug$section" "$d/find-debug.o"
+            if ! cmp "$d/find-plain$section" "$d/find-debug$section"; then
+              objdump -dr "$d/find-plain.o" "$d/find-debug.o" | tee "$d/find-disassembly.txt"
+              exit 1
+            fi
+          done
       - name: Compare representative optimized kernels
         if: always() && steps.native_build.outcome == 'success'
         run: |
@@ -84,6 +128,21 @@ jobs:
           cat "$d/corpus/corpus.json"
           find "$d/corpus" -name run.log -print -exec cat {} ';'
           exit "$status"
+      - name: Collect pinned rustfmt patch for candidate
+        if: always()
+        working-directory: compiler
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/quality"
+          rustup toolchain install nightly-2026-12-01 --profile minimal --component rustfmt
+          rustup run nightly-2026-12-01 rustfmt --edition 2021 --unstable-features --skip-children -- \
+            crates/backend-x86/src/lib.rs crates/backend-x86/src/machine_typeid.rs crates/backend-x86/src/physical_provenance.rs \
+            crates/backend-x86/src/typeid_dwarf.rs crates/backend-x86/src/binary.rs \
+            crates/backend-x86/tests/unit/physical_origin_handoff.rs crates/backend/src/native_integer.rs \
+            crates/backend/src/dwarf_line.rs tools/mini-c-driver/src/lib.rs tools/mini-c-driver/src/main.rs \
+            tools/mini-c-driver/src/source_debug.rs tools/mini-c-driver/tests/unit/checked_source_debug.rs
+          git diff --binary -- '*.rs' > "$RUNNER_TEMP/quality/rustfmt.patch"
+          git diff --stat -- '*.rs'
       - uses: actions/upload-artifact@v4
         if: always()
         with:
