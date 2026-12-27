@@ -1,0 +1,85 @@
+# Temporary exact-source validation for compiler PR 5076. Do not merge.
+name: FZ-OPS exact-SHA Alive-lite fuzz rehearsal
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/validate-fz-ops-proof-replay.yml'
+permissions:
+  contents: read
+jobs:
+  replay:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: b759d3b8fe098aec44ba5b66ab8fc9753845138f
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - name: Prepare pinned toolchain and solver
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = b759d3b8fe098aec44ba5b66ab8fc9753845138f
+          sudo apt-get update
+          sudo apt-get install -y z3
+          rustup toolchain install nightly-2026-12-01 --profile minimal --component rust-src
+          cargo +nightly-2026-12-01 install cargo-fuzz --locked
+      - name: Build and capture real guided transitions
+        working-directory: fuzz
+        env:
+          IR_OPT_TRANSITION_DIR: ${{ github.workspace }}/fuzz/artifacts/ir_opt/transitions
+          IR_OPT_MAX_TRANSITIONS: "128"
+          IR_OPT_SAMPLE_RATE: "10"
+          IR_OPT_SOURCE_SHA: b759d3b8fe098aec44ba5b66ab8fc9753845138f
+          IR_OPT_TOOLCHAIN: nightly-2026-12-01
+        run: |
+          set -euo pipefail
+          timeout 900 cargo +nightly-2026-12-01 fuzz build ir_opt --sanitizer none
+          bin="$(find target -type f -name ir_opt -perm -u=x -print -quit)"
+          test -n "$bin"
+          mkdir -p "$IR_OPT_TRANSITION_DIR"
+          timeout --kill-after=15s 150s bash ../tools/run_parallel_ir_opt_fuzz.sh "$bin" 30 2 12345 "$RUNNER_TEMP/ir-opt-workers"
+      - name: Configure trusted GitHub SSH host
+        run: bash tools/configure_github_ssh_host.sh
+      - name: Authorize existing CI key for pinned frontend dependencies
+        uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.CI_KEY }}
+      - name: Check private dependency access without printing credentials
+        run: |
+          set -euo pipefail
+          git ls-remote ssh://git@github.com/bingordo/mini-c.git HEAD >/dev/null
+          git ls-remote ssh://git@github.com/bingordo/oberon.git HEAD >/dev/null
+      - name: Execute the same bounded proof step as candidate workflow
+        env:
+          RUSTUP_TOOLCHAIN: nightly-2026-12-01
+          CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+        run: |
+          set -euo pipefail
+          z3 --version
+          out="$RUNNER_TEMP/ir-opt-proof"
+          mkdir -p "$out"
+          timeout --kill-after=15s 600s bash -euo pipefail -c '
+            python3 tools/ir_opt_proof_replay.py self-test --out "$1/control" | tee "$1/control.log"
+            grep -Fx IR_OPT_ALIVE_SELF_TEST_OK "$1/control.log"
+            python3 tools/ir_opt_proof_replay.py replay --transitions fuzz/artifacts/ir_opt/transitions --out "$1/replay" --max-cases 32 --sample-rate 10 --smt-timeout-ms 2000 --source-sha b759d3b8fe098aec44ba5b66ab8fc9753845138f
+          ' _ "$out"
+          cat "$out/replay/proof_summary.json" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 - "$out/replay/proof_summary.json" <<'PY'
+          import json, sys
+          with open(sys.argv[1]) as f:
+              s = json.load(f)
+          if not s["z3_available"] or s["selected"] == 0 or s["PROVEN"] == 0 or s["COUNTEREXAMPLE"]:
+              raise SystemExit("Alive-lite replay did not produce nonzero proofs without counterexamples")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fz-ops-proof-rehearsal
+          path: |
+            ${{ runner.temp }}/ir-opt-proof/
+            ${{ runner.temp }}/ir-opt-workers/
+            fuzz/artifacts/ir_opt/
+          retention-days: 7
