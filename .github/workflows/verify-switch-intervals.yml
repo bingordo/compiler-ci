@@ -1,107 +1,73 @@
-name: Native switch interval IR and optimizer validation
+name: CI-only switch benchmark correctness preflight
 
 on:
-  push:
-    branches: [main]
+  pull_request:
     paths:
       - '.github/workflows/verify-switch-intervals.yml'
-  workflow_dispatch:
-    inputs:
-      source_ref:
-        description: Exact compiler branch, tag or commit to validate
-        required: false
-        default: main
-        type: string
 
 permissions:
   contents: read
 
-concurrency:
-  group: switch-interval-validation
-  cancel-in-progress: true
-
 jobs:
-  validate:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
+  preflight:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86
+          - runner: ubuntu-24.04-arm
+            target: aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     steps:
-      - name: Checkout validation harness
-        uses: actions/checkout@v4
+      - uses: webfactory/ssh-agent@v0.9.0
         with:
-          persist-credentials: false
-      - name: Checkout exact compiler source
-        uses: actions/checkout@v4
+          ssh-private-key: ${{ secrets.CI_KEY }}
+      - run: ssh-keyscan github.com >> ~/.ssh/known_hosts
+      - uses: actions/checkout@v4
         with:
           repository: bingordo/compiler
-          ref: ${{ github.event_name == 'push' && 'b7825756e3d17bb30872c67acd9b4da9db9bd23a' || inputs.source_ref || 'main' }}
+          ref: de41a7d1b66860ea38716a00ff7c4e81c7acd5ae
           path: compiler
           ssh-key: ${{ secrets.CI_KEY }}
           persist-credentials: false
-      - name: Restrict the compiler workspace to the native core
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          from pathlib import Path
-          Path('compiler/Cargo.toml').write_text('''[workspace]
-          resolver = "2"
-          members = ["crates/ir", "crates/opt", "crates/backend", "crates/backend-x86"]
-          ''')
-          PY
-      - name: Record immutable compiler source identity
-        id: source
-        shell: bash
-        run: |
-          set -euo pipefail
-          sha="$(git -C compiler rev-parse HEAD)"
-          [[ "$sha" == b7825756e3d17bb30872c67acd9b4da9db9bd23a ]]
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
-          echo "Compiler source: $sha" >> "$GITHUB_STEP_SUMMARY"
-      - name: Restore Rust build cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: compiler -> target
-          key: switch-interval-validation-v1
-          cache-workspace-crates: 'true'
-      - name: Verify canonical IR intervals and text/binary codecs
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Isolate core and capture provenance
         working-directory: compiler
-        shell: bash
         run: |
           set -euo pipefail
-          cargo test -p compiler-ir --test switch_cfg
-      - name: Verify SCCP exact-constant interval selection and default edges
+          test "$(git rev-parse HEAD)" = "de41a7d1b66860ea38716a00ff7c4e81c7acd5ae"
+          printf '%s\n' '[workspace]' 'resolver = "2"' 'members = ["crates/ir", "crates/ir-macros", "crates/opt", "crates/backend", "crates/backend-x86", "crates/backend-aarch64"]' >Cargo.toml
+          mkdir -p "$RUNNER_TEMP/switch-preflight"
+          { git rev-parse HEAD; lscpu; uname -a; rustc -Vv; gcc --version; clang --version; } >"$RUNNER_TEMP/switch-preflight/provenance.txt"
+      - name: AArch64 direct rel32 and SSA edge-copy regression
+        if: matrix.target == 'aarch64'
         working-directory: compiler
-        shell: bash
         run: |
           set -euo pipefail
-          cargo test -p compiler-opt --lib sccp_folds_constant_switch
-          cargo test -p compiler-opt --lib sccp_constant_switch_interval_miss
-      - name: Run complete optimizer library regression suite
+          cargo test -p compiler-backend-aarch64 --lib switch_table_native_typeid_tests -- --nocapture
+          cargo test -p compiler-backend-aarch64 --lib switch_table_native_tests -- --nocapture
+      - name: Validate generated and external-call dispatch corpus
         working-directory: compiler
-        shell: bash
         run: |
           set -euo pipefail
-          cargo test -p compiler-opt --lib
-      - name: Run complete shared backend library regression suite
-        working-directory: compiler
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo test -p compiler-backend --lib
-      - name: Run strict Clippy over IR, optimizer and native backends
-        working-directory: compiler
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo clippy -p compiler-ir -p compiler-opt -p compiler-backend -p compiler-backend-x86 --all-targets -- -D warnings
-      - name: Publish validation summary
+          # This is a correctness/size preflight, not a controlled timing result.
+          # Preserve raw observations, do not infer runtime speedups from hosted CI.
+          out="$RUNNER_TEMP/switch-preflight"
+          status=0
+          for kind in generated dispatch; do
+            if [[ "${{ matrix.target }}" == x86 ]]; then
+              cargo test -p compiler-backend-x86 --test switch_classifier_native "benchmark_${kind}_switch_corpus" -- --ignored --nocapture >"$out/$kind.log" 2>&1 || status=1
+            else
+              cargo test -p compiler-backend-aarch64 --lib "benchmark_aarch64_${kind}_switch_corpus" -- --ignored --nocapture >"$out/$kind.log" 2>&1 || status=1
+            fi
+            cat "$out/$kind.log"
+            grep -Eq 'test result: ok[.] 1 passed; 0 failed' "$out/$kind.log" || status=1
+          done
+          exit "$status"
+      - uses: actions/upload-artifact@v4
         if: always()
-        shell: bash
-        env:
-          SOURCE_SHA: ${{ steps.source.outputs.sha }}
-        run: |
-          {
-            echo "Compiler source: $SOURCE_SHA"
-            echo "Candidate: bingordo/compiler#3970"
-            echo "Coverage: interval verification, text v3, binary v1/v2 compatibility, SCCP edge selection, shared backend range lowering, optimizer suite and strict Clippy."
-          } >> "$GITHUB_STEP_SUMMARY"
+        with:
+          name: switch-preflight-${{ matrix.target }}
+          path: ${{ runner.temp }}/switch-preflight
