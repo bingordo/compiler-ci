@@ -1,0 +1,94 @@
+name: Parrot full compiler integrated-test pilot
+on:
+  pull_request:
+    paths: ['.github/workflows/parrot-integrated-once.yml']
+permissions:
+  contents: read
+jobs:
+  parrot:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'audit/parrot-integrated-20261226'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '1'
+      COMPILER_SHA: ca4b1dea7ad91143027f3d1e3fc2e15f7da8c98f
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: ca4b1dea7ad91143027f3d1e3fc2e15f7da8c98f
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - name: Install pinned Parrot release and prepare full Rust scope
+        working-directory: compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$COMPILER_SHA"
+          out="$RUNNER_TEMP/parrot-report"
+          mkdir -p "$out" "$RUNNER_TEMP/parrot-bin"
+          curl -fLsS --retry 3 https://github.com/ghassan-gaidi/parrot/releases/download/v1.2.0/parrot-x86_64-unknown-linux-gnu.tar.gz -o "$RUNNER_TEMP/parrot.tar.gz"
+          echo "5df8d199fa9210db0840899cc7d08b27ab1cae489828984b4b557ac3fa7b8366  $RUNNER_TEMP/parrot.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/parrot.tar.gz" -C "$RUNNER_TEMP/parrot-bin"
+          bin="$(find "$RUNNER_TEMP/parrot-bin" -type f -name parrot -print -quit)"
+          test -x "$bin"
+          dirname "$bin" >> "$GITHUB_PATH"
+          "$bin" --version | tee "$out/version.txt"
+          git rev-parse HEAD > "$out/compiler-sha.txt"
+          # Synthetic baseline only: preserve all non-Rust files so Parrot
+          # treats every tracked Rust line as added without editing source.
+          export GIT_INDEX_FILE="$RUNNER_TEMP/parrot-index"
+          git read-tree HEAD
+          git ls-files -z -- '*.rs' | git update-index --force-remove -z --stdin
+          tree="$(git write-tree)"
+          unset GIT_INDEX_FILE
+          base="$(printf '%s\n' 'Synthetic Rust audit baseline' | git -c user.name=Parrot -c user.email=parrot@example.invalid commit-tree "$tree")"
+          echo "PARROT_RANGE=$base..$COMPILER_SHA" >> "$GITHUB_ENV"
+          git diff --name-only "$base" "$COMPILER_SHA" > "$out/rust-scope.txt"
+          test -s "$out/rust-scope.txt"
+      - name: Static findings and uncached mutation plan
+        working-directory: compiler
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/parrot-report"
+          parrot diff "$PARROT_RANGE" --static-only --report-only --format json > "$out/static.json"
+          parrot diff "$PARROT_RANGE" --dry-run --max-mutants 1000000 --full-suite --no-test-selection --no-cache --format json > "$out/plan.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: parrot-plan
+          path: ${{ runner.temp }}/parrot-report/
+      - name: Install integration test prerequisites
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gdb qemu-user gcc-aarch64-linux-gnu gcc-riscv64-linux-gnu z3
+          rustc --version
+          cargo --version
+      - uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.CI_KEY }}
+      - name: Prefetch compiler dependencies
+        working-directory: compiler
+        run: |
+          bash tools/configure_github_ssh_host.sh
+          cargo fetch --locked
+      - name: Execute initial mutation cycle with all ordinary Rust tests
+        working-directory: compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset SSH_AUTH_SOCK SSH_AGENT_PID
+          export CARGO_NET_OFFLINE=true
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/parrot-target"
+          out="$RUNNER_TEMP/parrot-report"
+          cargo test --workspace --lib --tests --no-run --locked 2>&1 | tee "$out/prebuild.log"
+          parrot diff "$PARROT_RANGE" --full-suite --no-test-selection --no-cache --max-mutants 25 --timeout-multiplier 5 --report-only --format json > "$out/mutations.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: parrot-mutation-results
+          path: ${{ runner.temp }}/parrot-report/
