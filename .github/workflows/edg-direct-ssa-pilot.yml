@@ -55,7 +55,7 @@ jobs:
           # Compiler PR #1877 is merged; use production main for regression.
           # Compiler EH-0 PR #1893 is merged; production main has the D1 guard.
           # Original C++17 iostream probes merged in compiler #1899.
-          ref: ${{ inputs.source_ref || 'main' }}
+          ref: 20617aed6e062b0a7bdb067c01cb1c913d8040a4
           path: compiler
           ssh-key: ${{ secrets.CI_KEY }}
           persist-credentials: false
@@ -72,6 +72,7 @@ jobs:
         run: |
           test "$(git -C edgcpp rev-parse HEAD)" = "$EDG_SOURCE_SHA"
           compiler_sha="$(git -C compiler rev-parse HEAD)"
+          test "$compiler_sha" = "20617aed6e062b0a7bdb067c01cb1c913d8040a4"
           echo "$compiler_sha" | tee -a "$GITHUB_STEP_SUMMARY"
           if [[ "${{ github.event_name }}" != workflow_dispatch ]]; then
             # Keep scheduled/push validation on moving compiler/main while
@@ -190,11 +191,12 @@ jobs:
           # Cargo otherwise resolves the private Mini-C Git dependency of
           # the unrelated driver even when testing compiler-ir alone.
           temp="$(mktemp -d)"
-          cp -a crates/ir "$temp/ir"
+          cp -a crates/ir crates/ir-macros "$temp/"
           cargo test --manifest-path "$temp/ir/Cargo.toml" sysv_gp_variadic_tests --lib
 
 
       - name: Build direct EDG to compiler-ir and x86 backend adapter
+        id: edg_build
         working-directory: compiler
         env:
           EDGCPP_SOURCE_DIR: ${{ github.workspace }}/edgcpp
@@ -203,6 +205,49 @@ jobs:
           EDGCPP_EDG_REVISION: ${{ env.EDG_SOURCE_SHA }}
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
+          source "$GITHUB_WORKSPACE/edgcpp/build/gcc-release/environment.sh"
+          export EDG_BASE="$GITHUB_WORKSPACE/edgcpp/bases/docker/dev-env/gcc"
+          cargo test --manifest-path tools/edg-driver/Cargo.toml c_switch::tests -- --nocapture 2>&1 | tee "$RUNNER_TEMP/edg-switch-tests.log"
+          grep -Eq 'test result: ok[.] [1-9][0-9]* passed; 0 failed' "$RUNNER_TEMP/edg-switch-tests.log"
+          cargo build --manifest-path tools/edg-driver/Cargo.toml
+
+      - name: EDG native switch range and nested break differential
+        working-directory: edgcpp/build/gcc-release
+        run: |
+          set -euo pipefail
+          source environment.sh
+          cp ../../../compiler/tools/edg-driver/tests/fixtures/native_switch_ranges.c switch_ranges.c
+          cp ../../../compiler/tools/edg-driver/tests/fixtures/native_switch_ranges_oracle.c switch_caller.c
+          binary="../../../compiler/tools/edg-driver/target/debug/compiler-edg-driver"
+          "$binary" switch_ranges.o --gcc --c11 --no_strict_gnu switch_ranges.c >switch_ranges.log 2>&1 || { cat switch_ranges.log; exit 1; }
+          gcc -std=gnu11 -O2 switch_ranges.c switch_caller.c -o switch_gcc
+          gcc -std=gnu11 -O2 switch_ranges.o switch_caller.c -o switch_native
+          ./switch_gcc >switch_gcc.txt
+          ./switch_native >switch_native.txt
+          python3 - <<'PY'
+          from pathlib import Path
+          import difflib
+          expected = Path("switch_gcc.txt").read_bytes()
+          actual = Path("switch_native.txt").read_bytes()
+          if not expected or expected != actual:
+              print("".join(difflib.unified_diff(expected.decode().splitlines(True), actual.decode().splitlines(True), fromfile="GCC", tofile="native")))
+              raise SystemExit("Native switch output mismatch")
+          print(f"Matched {len(expected.splitlines())} output rows")
+          PY
+          echo "Native GNU switch interval and nested break differential passed" >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Full EDG test gate (preserved)
+        if: ${{ success() || failure() }}
+        working-directory: compiler
+        env:
+          EDGCPP_SOURCE_DIR: ${{ github.workspace }}/edgcpp
+          EDGCPP_COMPILE_COMMANDS: ${{ github.workspace }}/edgcpp/build/gcc-release/compile_commands.json
+          EDGCPP_LIB_DIR: ${{ github.workspace }}/edgcpp/build/gcc-release/lib
+          EDGCPP_EDG_REVISION: ${{ env.EDG_SOURCE_SHA }}
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          source "$GITHUB_WORKSPACE/edgcpp/build/gcc-release/environment.sh"
+          export EDG_BASE="$GITHUB_WORKSPACE/edgcpp/bases/docker/dev-env/gcc"
           cargo test --manifest-path tools/edg-driver/Cargo.toml
           cargo test --manifest-path tools/edg-driver/Cargo.toml \
             lvalue_adjust_ -- --nocapture \
@@ -217,7 +262,58 @@ jobs:
           done
           cargo build --manifest-path tools/edg-driver/Cargo.toml
 
+      - name: Executable oracles for formerly unsupported C fixtures
+        if: ${{ !cancelled() && steps.edg_build.outcome == 'success' }}
+        working-directory: edgcpp/build/gcc-release
+        run: |
+          set -euo pipefail
+          source environment.sh
+          binary="../../../compiler/tools/edg-driver/target/debug/compiler-edg-driver"
+          fixtures="../../../compiler/tools/edg-driver/tests/fixtures"
+          failures=0
+          check_feature() {
+            local file="$1" required="$2" declarations="$3" body="$4"
+            local source="$fixtures/$file"
+            rm -f feature.o feature.log feature_gcc feature_native
+            printf '%s\n' "$declarations" "int main(void) { $body return 0; }" >feature_driver.c
+            if ! gcc -std=c11 -O2 "$source" feature_driver.c -o feature_gcc || ! ./feature_gcc; then
+              echo "GCC oracle failed: $file"; failures=$((failures+1)); return
+            fi
+            if "$binary" feature.o --c11 "$source" >feature.log 2>&1; then
+              if gcc -std=c11 -O2 feature.o feature_driver.c -o feature_native && ./feature_native; then
+                echo "PASS $file"; echo "PASS $file" >>"$GITHUB_STEP_SUMMARY"
+              else
+                echo "WRONG RESULT $file"; failures=$((failures+1))
+              fi
+            else
+              cat feature.log
+              if [[ "$required" = yes || -e feature.o ]]; then
+                echo "UNEXPECTED REJECTION $file"; failures=$((failures+1))
+              else
+                echo "UNSUPPORTED $file"; echo "UNSUPPORTED $file" >>"$GITHUB_STEP_SUMMARY"
+              fi
+            fi
+          }
+          check_feature 'edg_native_d3_calls_bad_void.c' yes 'int edg_d3_bad_void(int);' 'for(int i=-15;i<=15;i++) if(edg_d3_bad_void(i)!=i)return 1;'
+          check_feature 'edg_native_d3c_bad_pointer.c' yes 'int edg_d3c_bad_pointer(int**,int);' 'int x=-17,*p=&x; if(edg_d3c_bad_pointer(&p,1)!=x||edg_d3c_bad_pointer(0,0)!=3)return 1;'
+          check_feature 'edg_native_c99_bad_pointer_update.c' yes 'int edg_c99_bad_pointer_update(int*);' 'int x=-5; for(int i=-4;i<8;i++) if(edg_c99_bad_pointer_update(&x)!=i||x!=i)return 1;'
+          check_feature 'edg_native_c99_bad_value_update.c' yes 'int edg_c99_bad_value_update(int);' 'for(int i=-12;i<12;i++)if(edg_c99_bad_value_update(i)!=i)return 1;'
+          check_feature 'edg_native_c99_bad_unbounded_for.c' no 'unsigned edg_c99_bad_unbounded_for(unsigned);' 'for(unsigned i=0;i<20;i++)if(edg_c99_bad_unbounded_for(i)!=i)return 1;'
+          check_feature 'edg_native_pointer_memory_bad_local.c' yes 'int edg_ptr_bad_local(int*);' 'for(int x=-15;x<16;x++)if(edg_ptr_bad_local(&x)!=x)return 1;'
+          check_feature 'edg_native_byte_strings_bad_short.c' yes 'int edg_bad_byte_short(unsigned short*);' 'unsigned short x[]={0,1,32768,65535};for(unsigned i=0;i<4;i++)if(edg_bad_byte_short(x+i)!=(int)x[i])return 1;'
+          check_feature 'edg_native_pointer_memory_bad_unsigned_index.c' no 'unsigned edg_ptr_bad_unsigned_index(unsigned*,unsigned);' 'unsigned x[]={0,1,0x80000000U,~0U};for(unsigned i=0;i<4;i++)if(edg_ptr_bad_unsigned_index(x,i)!=x[i])return 1;'
+          check_feature 'edg_native_byte_strings_bad_unsigned_index.c' no 'int edg_bad_byte_unsigned_index(const unsigned char*,unsigned);' 'unsigned char x[]={0,1,128,255};for(unsigned i=0;i<4;i++)if(edg_bad_byte_unsigned_index(x,i)!=x[i])return 1;'
+          check_feature 'edg_native_pointer_calls_bad_void.c' yes 'int edg_call_bad_void(int*); int edg_external_void(void*p){return *(int*)p+3;}' 'int x=8;if(edg_call_bad_void(&x)!=11)return 1;'
+          check_feature 'edg_native_pointer_calls_bad_nested.c' no 'int edg_call_bad_nested(int); int edg_external_i32(int n){return n+3;} int edg_external_i32_twice(int n){return n*2;}' 'for(int x=-15;x<16;x++)if(edg_call_bad_nested(x)!=x*2+3)return 1;'
+          check_feature 'edg_native_local_arrays_bad_short.c' yes 'int edg_bad_short_array(int);' 'int x[]={-32768,-1,0,1,32767};for(unsigned i=0;i<5;i++)if(edg_bad_short_array(x[i])!=x[i])return 1;'
+          check_feature 'edg_native_local_arrays_bad_ptrlocal.c' yes 'int edg_bad_pointer_local(int);' 'for(int x=-15;x<16;x++)if(edg_bad_pointer_local(x)!=x)return 1;'
+          check_feature 'edg_native_struct_fields_bad_arrow.c' yes 'struct R{int value;}; int edg_bad_record_arrow(struct R*);' 'struct R x={-17};if(edg_bad_record_arrow(&x)!=x.value)return 1; x.value=99;if(edg_bad_record_arrow(&x)!=99)return 1;'
+          check_feature 'edg_native_d3_bad_float.c' no 'double edg_d3_bad_float(unsigned);' 'unsigned x[]={0,1,0x80000000U,~0U};for(unsigned i=0;i<4;i++)if(edg_d3_bad_float(x[i])!=(double)x[i])return 1;'
+          check_feature 'edg_native_d3_bad_pointer.c' yes 'int edg_d3_bad_pointer(int**);' 'int x=-47,*p=&x;if(edg_d3_bad_pointer(&p)!=x)return 1;'
+          test "$failures" = 0
+
       - name: EDG TypeId-native source producer contract
+        if: ${{ !cancelled() && steps.edg_build.outcome == 'success' }}
         working-directory: compiler
         run: |
           set -euo pipefail
@@ -251,6 +347,7 @@ jobs:
           fi
 
       - name: Native direct compiler IR x86 ELF versus GCC differential
+        if: ${{ !cancelled() && steps.edg_build.outcome == 'success' }}
         working-directory: compiler
         run: |
           set -euo pipefail
@@ -304,6 +401,7 @@ jobs:
           )
 
       - name: Native EDG automatic INTEGER SSA local GCC differential
+        if: ${{ !cancelled() && steps.edg_build.outcome == 'success' }}
         working-directory: compiler
         run: |
           set -euo pipefail
@@ -334,6 +432,7 @@ jobs:
           )
 
       - name: EDG native if/while CFG SSA join and loop phi GCC differential
+        if: ${{ !cancelled() && steps.edg_build.outcome == 'success' }}
         working-directory: compiler
         run: |
           set -euo pipefail
@@ -378,7 +477,22 @@ jobs:
             gcc -std=c11 -O2 -Wall -Wextra -Werror edg_sc_state.o edg_native_cfg_sc_state_driver.c -o compiler_edg_sc_state
             ./gcc_edg_sc_state
             ./compiler_edg_sc_state
-            for source in edg_native_cfg_bad_uninit_if.c edg_native_cfg_bad_uninit_loop.c edg_native_cfg_bad_shadow_uninit.c edg_native_cfg_bad_do.c edg_native_cfg_bad_goto.c edg_native_cfg_bad_volatile.c; do
+            # Top-level goto is already supported by main. Verify native execution.
+            "$binary" edg_cfg_goto.o --c11 edg_native_cfg_bad_goto.c
+          cat >edg_cfg_goto_driver.c <<'EOF'
+          int edg_cfg_bad_goto(int);
+          int main(void) {
+              const int values[] = {-2147483647-1,-91,-1,0,1,91,2147483647};
+              for (unsigned i=0;i<sizeof(values)/sizeof(values[0]);++i)
+                  if (edg_cfg_bad_goto(values[i])!=values[i]) return 1;
+              return 0;
+          }
+          EOF
+            gcc -std=c11 -O2 edg_native_cfg_bad_goto.c edg_cfg_goto_driver.c -o gcc_edg_goto
+            gcc -std=c11 -O2 edg_cfg_goto.o edg_cfg_goto_driver.c -o compiler_edg_goto
+            ./gcc_edg_goto
+            ./compiler_edg_goto
+            for source in edg_native_cfg_bad_uninit_if.c edg_native_cfg_bad_uninit_loop.c edg_native_cfg_bad_shadow_uninit.c edg_native_cfg_bad_do.c edg_native_cfg_bad_volatile.c; do
               rm -f bad_edg_cfg.o bad_edg_cfg.log
               if "$binary" bad_edg_cfg.o --c11 "$source" >bad_edg_cfg.log 2>&1; then
                 echo "Unsupported source unexpectedly compiled: $source"
@@ -390,6 +504,7 @@ jobs:
           )
 
       - name: EDG D3 checked C integer promotions casts and scalar operations versus GCC
+        if: ${{ !cancelled() && steps.edg_build.outcome == 'success' }}
         working-directory: compiler
         run: |
           set -euo pipefail
@@ -421,18 +536,30 @@ jobs:
             gcc -std=c11 -O2 -Wall -Wextra -Werror edg_d3_effect.o edg_d3_effect_driver.c -o compiler_edg_d3_effect
             ./gcc_edg_d3_effect
             ./compiler_edg_d3_effect
-            for source in edg_native_d3_bad_bool.c edg_native_d3_bad_short.c edg_native_d3_bad_float.c edg_native_d3_bad_pointer.c; do
-              rm -f bad_edg_d3.o bad_edg_d3.log
-              if "$binary" bad_edg_d3.o --c11 "$source" >bad_edg_d3.log 2>&1; then
-                echo "Unsupported EDG D3 C semantics unexpectedly compiled: $source"
-                exit 1
-              fi
-              test ! -e bad_edg_d3.o
-              cat bad_edg_d3.log
-            done
+            # _Bool is admitted; signed short formal remains outside the
+            # currently checked source parameter ABI. Preserve both checks.
+            "$binary" edg_d3_bool.o --c11 edg_native_d3_bad_bool.c
+            printf '%s\n' '_Bool edg_d3_bad_bool(unsigned);' 'int main(void) { const unsigned x[]={0,1,2,0x80000000U,~0U}; for(unsigned i=0;i<5;i++) if(edg_d3_bad_bool(x[i])!=(x[i]!=0))return 1; return 0; }' >edg_d3_bool_driver.c
+            gcc -std=c11 -O2 edg_native_d3_bad_bool.c edg_d3_bool_driver.c -o gcc_edg_bool
+            gcc -std=c11 -O2 edg_d3_bool.o edg_d3_bool_driver.c -o compiler_edg_bool
+            ./gcc_edg_bool
+            ./compiler_edg_bool
+            rm -f edg_d3_short.o edg_d3_short.log
+            if "$binary" edg_d3_short.o --c11 edg_native_d3_bad_short.c >edg_d3_short.log 2>&1; then
+              printf '%s\n' 'long long edg_d3_bad_short(short);' 'int main(void) { const short x[]={-32768,-123,-1,0,1,123,32767}; for(unsigned i=0;i<7;i++) if(edg_d3_bad_short(x[i])!=(long long)x[i])return 1; return 0; }' >edg_d3_short_driver.c
+              gcc -std=c11 -O2 edg_native_d3_bad_short.c edg_d3_short_driver.c -o gcc_edg_short
+              gcc -std=c11 -O2 edg_d3_short.o edg_d3_short_driver.c -o compiler_edg_short
+              ./gcc_edg_short
+              ./compiler_edg_short
+            else
+              cat edg_d3_short.log
+              test ! -e edg_d3_short.o
+              grep -F 'supports only plain I32/I64 integer types' edg_d3_short.log
+            fi
           )
 
       - name: EDG D3 checked direct integer SysV calls versus GCC
+        if: ${{ !cancelled() && steps.edg_build.outcome == 'success' }}
         working-directory: compiler
         run: |
           set -euo pipefail
@@ -459,7 +586,7 @@ jobs:
               exit 1
             fi
             nm -u edg_d3_variadic_native.o | grep -q 'edg_d3_varargs'
-            for source in edg_native_d3_calls_bad_indirect.c edg_native_d3_calls_bad_void.c; do
+            for source in edg_native_d3_calls_bad_indirect.c; do
               rm -f bad_edg_d3_calls.o bad_edg_d3_calls.log
               if "$binary" bad_edg_d3_calls.o --c11 "$source" >bad_edg_d3_calls.log 2>&1; then
                 echo "Unsupported direct C call unexpectedly compiled: $source"
@@ -471,6 +598,7 @@ jobs:
           )
 
       - name: EDG D3c C ternary and logical expressions as real SSA values
+        if: ${{ !cancelled() && steps.edg_build.outcome == 'success' }}
         working-directory: compiler
         run: |
           set -euo pipefail
@@ -506,18 +634,10 @@ jobs:
             gcc -std=c11 -O2 -Wall -Wextra -Werror edg_d3c_ternary.o edg_d3c_logical.o edg_d3c_effect_driver.c -o compiler_edg_d3c_effect
             ./gcc_edg_d3c_effect
             ./compiler_edg_d3c_effect
-            for source in edg_native_d3c_bad_pointer.c; do
-              rm -f bad_d3c.o bad_d3c.log
-              if "$binary" bad_d3c.o --c11 "$source" >bad_d3c.log 2>&1; then
-                echo "Source with unmodeled C expression effects unexpectedly compiled: $source"
-                exit 1
-              fi
-              test ! -e bad_d3c.o
-              cat bad_d3c.log
-            done
           )
 
       - name: EDG C99 for loops and scalar compound SSA updates vs GCC
+        if: ${{ !cancelled() && steps.edg_build.outcome == 'success' }}
         working-directory: compiler
         run: |
           set -euo pipefail
@@ -537,7 +657,7 @@ jobs:
             gcc -std=c11 -O2 -Wall -Wextra -Werror edg_c99_loops.o edg_native_c99_loops_driver.c -o compiler_edg_c99
             ./gcc_edg_c99
             ./compiler_edg_c99
-            for source in edg_native_c99_bad_break.c edg_native_c99_bad_continue.c edg_native_c99_bad_pointer_update.c edg_native_c99_bad_value_update.c edg_native_c99_bad_unbounded_for.c; do
+            for source in edg_native_c99_bad_break.c edg_native_c99_bad_continue.c; do
               rm -f bad_edg_c99.o bad_edg_c99.log
               if "$binary" bad_edg_c99.o --c11 "$source" >bad_edg_c99.log 2>&1; then
                 echo "Unsupported native C99 control/effect semantics unexpectedly compiled: $source"
@@ -549,6 +669,7 @@ jobs:
           )
 
       - name: EDG C-fast P0 checked integer-pointer native memory GCC differential
+        if: ${{ !cancelled() && steps.edg_build.outcome == 'success' }}
         working-directory: compiler
         run: |
           set -euo pipefail
@@ -569,7 +690,7 @@ jobs:
             gcc -std=c11 -O2 -Wall -Wextra -Werror edg_ptr_native.o edg_native_pointer_memory_driver.c -o compiler_edg_ptr
             ./gcc_edg_ptr
             ./compiler_edg_ptr
-            for source in edg_native_pointer_memory_bad_volatile.c edg_native_pointer_memory_bad_local.c edg_native_byte_strings_bad_short.c edg_native_pointer_memory_bad_unsigned_index.c; do
+            for source in edg_native_pointer_memory_bad_volatile.c; do
               rm -f bad_edg_ptr.o bad_edg_ptr.log
               if "$binary" bad_edg_ptr.o --c11 "$source" >bad_edg_ptr.log 2>&1; then
                 echo "Unsupported native C pointer source unexpectedly compiled: $source"
@@ -581,6 +702,7 @@ jobs:
           )
 
       - name: EDG C-fast P0b source byte memory and string kernels vs GCC
+        if: ${{ !cancelled() && steps.edg_build.outcome == 'success' }}
         working-directory: compiler
         run: |
           set -euo pipefail
@@ -600,7 +722,7 @@ jobs:
             gcc -std=c11 -O2 -Wall -Wextra -Werror edg_byte_native.o edg_native_byte_strings_driver.c -o compiler_edg_byte
             ./gcc_edg_byte
             ./compiler_edg_byte
-            for source in edg_native_byte_strings_bad_volatile.c edg_native_byte_strings_bad_const_store.c edg_native_byte_strings_bad_short.c edg_native_byte_strings_bad_unsigned_index.c; do
+            for source in edg_native_byte_strings_bad_volatile.c edg_native_byte_strings_bad_const_store.c; do
               rm -f bad_byte_native.o bad_byte.log
               if "$binary" bad_byte_native.o --c11 "$source" >bad_byte.log 2>&1; then
                 echo "EDG byte source unexpectedly accepted unsupported code: $source"
@@ -611,6 +733,7 @@ jobs:
             done
           )
       - name: EDG C-fast P1 source-typed pointer calls and libc puts vs GCC
+        if: ${{ !cancelled() && steps.edg_build.outcome == 'success' }}
         working-directory: compiler
         run: |
           set -euo pipefail
@@ -632,7 +755,7 @@ jobs:
             ./compiler_edg_ptr_calls >native_pointer_call.out
             test "$(cat gcc_pointer_call.out)" = "$(cat native_pointer_call.out)"
             test "$(cat native_pointer_call.out)" = 'EDG native pointer direct call to libc puts'
-            for source in edg_native_pointer_calls_bad_void.c edg_native_pointer_calls_bad_nested.c edg_native_pointer_calls_bad_qualifier.c; do
+            for source in edg_native_pointer_calls_bad_qualifier.c; do
               rm -f bad_ptr_call_native.o bad_ptr_call.log
               if "$binary" bad_ptr_call_native.o --c11 "$source" >bad_ptr_call.log 2>&1; then
                 echo "Unsupported pointer call source unexpectedly compiled: $source"
@@ -643,6 +766,7 @@ jobs:
             done
           )
       - name: EDG C-fast P2 native local arrays and decay vs original GCC
+        if: ${{ !cancelled() && steps.edg_build.outcome == 'success' }}
         working-directory: compiler
         run: |
           set -euo pipefail
@@ -662,7 +786,7 @@ jobs:
             gcc -std=c11 -O2 -Wall -Wextra -Werror edg_arrays_native.o edg_native_local_arrays_driver.c -o compiler_edg_arrays
             ./gcc_edg_arrays
             ./compiler_edg_arrays
-            for source in edg_native_local_arrays_bad_vla.c edg_native_local_arrays_bad_init.c edg_native_local_arrays_bad_short.c edg_native_local_arrays_bad_ptrlocal.c; do
+            for source in edg_native_local_arrays_bad_vla.c edg_native_local_arrays_bad_init.c; do
               rm -f bad_edg_arrays.o bad_edg_arrays.log
               if "$binary" bad_edg_arrays.o --c11 "$source" >bad_edg_arrays.log 2>&1; then
                 echo "Unsupported EDG native automatic array source unexpectedly compiled: $source"
@@ -673,6 +797,7 @@ jobs:
             done
           )
       - name: EDG G7 self-contained native C main, crt link and exact exits
+        if: ${{ !cancelled() && steps.edg_build.outcome == 'success' }}
         working-directory: compiler
         run: |
           set -euo pipefail
@@ -706,6 +831,7 @@ jobs:
             done
           )
       - name: EDG C-fast P2b exact struct scalar fields vs original GCC
+        if: ${{ !cancelled() && steps.edg_build.outcome == 'success' }}
         working-directory: compiler
         run: |
           set -euo pipefail
@@ -725,7 +851,7 @@ jobs:
             gcc -std=c11 -O2 -Wall -Wextra -Werror edg_struct_native.o edg_native_struct_fields_driver.c -o compiler_edg_struct
             ./gcc_edg_struct
             ./compiler_edg_struct
-            for source in edg_native_struct_fields_bad_bitfield.c edg_native_struct_fields_bad_initializer.c edg_native_struct_fields_bad_union.c edg_native_struct_fields_bad_short.c edg_native_struct_fields_bad_arrow.c; do
+            for source in edg_native_struct_fields_bad_bitfield.c edg_native_struct_fields_bad_initializer.c edg_native_struct_fields_bad_union.c edg_native_struct_fields_bad_short.c; do
               rm -f bad_edg_struct.o bad_edg_struct.log
               if "$binary" bad_edg_struct.o --c11 "$source" >bad_edg_struct.log 2>&1; then
                 echo "Unsupported C struct source unexpectedly compiled: $source"
@@ -736,6 +862,7 @@ jobs:
             done
           )
       - name: EDG C++0 source authoritative linker names vs GCC Itanium nm
+        if: ${{ !cancelled() && steps.edg_build.outcome == 'success' }}
         env:
           EDGCPP_SOURCE_DIR: ${{ github.workspace }}/edgcpp
           EDGCPP_COMPILE_COMMANDS: ${{ github.workspace }}/edgcpp/build/gcc-release/compile_commands.json
@@ -762,6 +889,7 @@ jobs:
             grep -F $'\t0\tedg_c_abi\t' edg_link_names.txt
           )
       - name: EDG glibc stdio.h native C include, puts and hello acceptance
+        if: ${{ !cancelled() && steps.edg_build.outcome == 'success' }}
         working-directory: compiler
         run: |
           set -euo pipefail
@@ -842,6 +970,7 @@ jobs:
           )
 
       - name: EDG original system iostream C++17 no-exceptions acceptance probe
+        if: ${{ !cancelled() && steps.edg_build.outcome == 'success' }}
         working-directory: compiler
         run: |
           set -euo pipefail
@@ -905,6 +1034,7 @@ jobs:
           )
 
       - name: EDG C++5 native scalar dynamic init-array vs G++, class negative
+        if: ${{ !cancelled() && steps.edg_build.outcome == 'success' }}
         working-directory: compiler
         run: |
           set -euo pipefail
@@ -1035,6 +1165,7 @@ jobs:
           )
 
       - name: EDG C++5 two writable static scalar globals vs G++
+        if: ${{ !cancelled() && steps.edg_build.outcome == 'success' }}
         working-directory: compiler
         run: |
           set -euo pipefail
@@ -1059,6 +1190,7 @@ jobs:
           )
 
       - name: EDG C++5 384 independent writable globals vs original G++
+        if: ${{ !cancelled() && steps.edg_build.outcome == 'success' }}
         working-directory: compiler
         run: |
           set -euo pipefail
@@ -1081,6 +1213,7 @@ jobs:
           )
 
       - name: EDG source direct TypeId native x86 ELF runtime parity matrix
+        if: ${{ !cancelled() && steps.edg_build.outcome == 'success' }}
         working-directory: compiler
         run: |
           set -euo pipefail
@@ -1148,3 +1281,79 @@ jobs:
             fi
             test ! -e typeid_bad_fp.o
           )
+
+      - name: Diagnose EDG full-suite failures against switch-free control
+        if: ${{ failure() }}
+        working-directory: compiler
+        env:
+          EDGCPP_SOURCE_DIR: ${{ github.workspace }}/edgcpp
+          EDGCPP_COMPILE_COMMANDS: ${{ github.workspace }}/edgcpp/build/gcc-release/compile_commands.json
+          EDGCPP_LIB_DIR: ${{ github.workspace }}/edgcpp/build/gcc-release/lib
+          EDGCPP_EDG_REVISION: ${{ env.EDG_SOURCE_SHA }}
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          source "$GITHUB_WORKSPACE/edgcpp/build/gcc-release/environment.sh"
+          export EDG_BASE="$GITHUB_WORKSPACE/edgcpp/bases/docker/dev-env/gcc"
+          # Diagnostic only: the unchanged full gate above still fails the job.
+          # Repeat candidate tests serially to distinguish ordering sensitivity.
+          run_suite() {
+            local manifest="$1" label="$2"
+            shift 2
+            local rc=0
+            cargo test --manifest-path "$manifest" -- "$@" >"$RUNNER_TEMP/$label.log" 2>&1 || rc=$?
+            cat "$RUNNER_TEMP/$label.log"
+            grep -E 'test result: (ok|FAILED)[.]' "$RUNNER_TEMP/$label.log"
+            echo "$label exit=$rc" >>"$GITHUB_STEP_SUMMARY"
+            grep -E 'test .* FAILED$|test result: (ok|FAILED)[.]' "$RUNNER_TEMP/$label.log" >>"$GITHUB_STEP_SUMMARY"
+          }
+          run_suite tools/edg-driver/Cargo.toml candidate_serial --test-threads=1
+          # Control uses the exact main parent, same bridge pin and CLZ
+          # compatibility fix only; no switch implementation or test edits.
+          baseline="$RUNNER_TEMP/edg-switch-control"
+          git worktree add --detach "$baseline" "03c8a642556cec5730af2cc4b05272b49217b2b8"
+          cp tools/edg-driver/Cargo.toml "$baseline/tools/edg-driver/Cargo.toml"
+          python3 - "$baseline/tools/edg-driver/src/lowering.rs" <<'PY'
+          from pathlib import Path
+          import sys
+          p = Path(sys.argv[1])
+          s = p.read_text()
+          old = "self.alloc(Op::IntUnary {\n                kind:compiler_ir::IntUnaryOp::Clz,bits:operand_bits,value,"
+          new = "self.alloc(Op::Builtin {\n                kind:compiler_ir::BuiltinId::Clz,bits:operand_bits,value,"
+          if old in s:
+              assert s.count(old) == 1
+              p.write_text(s.replace(old,new))
+          else:
+              assert new in s
+          PY
+          run_suite "$baseline/tools/edg-driver/Cargo.toml" control_serial --test-threads=1
+          run_suite "$baseline/tools/edg-driver/Cargo.toml" control_default
+          # Diagnostic-only instrumentation of the public fixture tests after
+          # the original candidate and control gates. No production code change.
+          for repo in "$PWD" "$baseline"; do
+            python3 - "$repo/tools/edg-driver/src/lowering/static_c_struct_tests.rs" <<'PY'
+          from pathlib import Path
+          import sys
+          p=Path(sys.argv[1])
+          s=p.read_text()
+          anchor='    let (integers,records)=partition.unwrap_or_else(|e| {'
+          assert s.count(anchor)==1
+          s=s.replace(anchor,anchor+'''
+                  // This test compiles only the checked-in public fixture.
+                  for v in &il.variable_initializers {
+                      let name=il.symbols.iter().find(|s|s.id==v.symbol)
+                          .map(|s|s.name.as_str()).unwrap_or("unknown");
+                      eprintln!("EDG_INIT_RECEIPT {} kind={} explicit={} uninitialized={} aggregate_image={}",
+                          name,v.kind,v.explicit,v.uninitialized,
+                          il.global_aggregate_initializers.iter().any(|i|i.symbol==v.symbol));
+                  }
+          ''')
+          p.write_text(s)
+          PY
+          done
+          # Bound investigative work; failure of the original gate remains.
+          for attempt in 1 2 3; do
+            run_suite tools/edg-driver/Cargo.toml "candidate_static_$attempt" static_c_ --test-threads=1
+            run_suite "$baseline/tools/edg-driver/Cargo.toml" "control_static_$attempt" static_c_ --test-threads=1
+          done
+          git worktree remove --force "$baseline"
