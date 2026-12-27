@@ -1,0 +1,55 @@
+name: Python generator clone census
+on:
+  pull_request:
+    paths: ['.github/workflows/python-clone-census-20261219.yml']
+permissions:
+  contents: read
+jobs:
+  census:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: 1068080d80b4f0f47ba21095686627bfaaf69b6d
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - name: Exact normalized function clones
+        working-directory: compiler
+        run: |
+          python3 - <<'PY'
+          import ast, collections, pathlib, subprocess, sys
+          print("REV", subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip(), "PYTHON",sys.version)
+          groups=collections.defaultdict(list)
+          totals=collections.Counter()
+          for path in sorted(pathlib.Path("tools").rglob("*.py")):
+              category="test" if path.name.startswith("test_") or "tests" in path.parts else "generated" if path.name.startswith("generated_") else "production"
+              source=path.read_text(encoding="utf-8")
+              totals[category,"files"]+=1
+              totals[category,"lines"]+=len(source.splitlines())
+              try:
+                  tree=ast.parse(source)
+              except SyntaxError as exc:
+                  print("PARSE_ERROR",path,exc)
+                  totals[category,"parse_errors"]+=1
+                  continue
+              for node in ast.walk(tree):
+                  if not isinstance(node,(ast.FunctionDef,ast.AsyncFunctionDef)):
+                      continue
+                  lines=node.end_lineno-node.lineno+1
+                  if lines<10:
+                      continue
+                  body=node.body
+                  if body and isinstance(body[0],ast.Expr) and isinstance(body[0].value,ast.Constant) and isinstance(body[0].value.value,str):
+                      body=body[1:]
+                  key=ast.dump(ast.Module(body=body,type_ignores=[]),include_attributes=False)
+                  groups[category,key].append((str(path),node.lineno,node.name,lines))
+          for category in ("production","test","generated"):
+              clones=[rows for (kind,_),rows in groups.items() if kind==category and len({r[0] for r in rows})>1]
+              clones.sort(key=lambda rows:sum(r[3] for r in rows)-max(r[3] for r in rows),reverse=True)
+              print("TOTAL",category,{k[1]:v for k,v in totals.items() if k[0]==category},"cross_file_groups",len(clones))
+              for rows in clones[:30]:
+                  print("CLONE",category,"gross_repeated_span",sum(r[3] for r in rows)-max(r[3] for r in rows),rows)
+          PY
