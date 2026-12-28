@@ -1,0 +1,102 @@
+name: LLVM SingleSource code-quality pilot
+on:
+  push:
+    branches: ['validate/llvm-kernel-quality-dec28']
+    paths: ['.github/workflows/llvm-kernel-quality-pilot.yml']
+permissions:
+  contents: read
+jobs:
+  comparison:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: e0d81f76980153ca0f09deefb44ebd131545fb16
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.CI_KEY }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: compiler -> target
+      - name: Build public production driver
+        run: cargo build --manifest-path compiler/Cargo.toml -p compiler --bin ticc
+      - name: Fetch pinned upstream LLVM sources
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          git init llvm-test-suite
+          git -C llvm-test-suite remote add origin https://github.com/llvm/llvm-test-suite.git
+          git -C llvm-test-suite -c protocol.version=2 fetch --depth=1 --filter=blob:none origin 3459fcc92182642b087a0c224654e4094fe8cc31
+          git -C llvm-test-suite sparse-checkout init --cone
+          git -C llvm-test-suite sparse-checkout set SingleSource/Benchmarks/Stanford SingleSource/Benchmarks/Shootout SingleSource/Benchmarks/Misc
+          git -C llvm-test-suite checkout --detach FETCH_HEAD
+          test "$(git -C llvm-test-suite rev-parse HEAD)" = 3459fcc92182642b087a0c224654e4094fe8cc31
+          test "$(git -C compiler rev-parse HEAD)" = e0d81f76980153ca0f09deefb44ebd131545fb16
+          { git -C compiler rev-parse HEAD; git -C llvm-test-suite rev-parse HEAD; gcc --version; compiler/target/debug/ticc --help; } > artifacts/provenance.txt 2>&1
+      - name: Compare unmodified C kernels
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          root = Path.cwd() / "llvm-test-suite/SingleSource/Benchmarks"
+          groups = {
+              "Stanford": "Bubblesort FloatMM Oscar Perm Puzzle Queens Quicksort RealMM Towers Treesort IntMM",
+              "Shootout": "ackermann ary3 fib2 hash heapsort lists matrix nestedloop random sieve strcat hello",
+              "Misc": "evalloop fp-convert lowercase matmul_f64_4x4 revertBits mandel-2",
+          }
+          sources = [str(root / group / (name + ".c")) for group, names in groups.items() for name in names.split()]
+          for name in sources:
+              assert Path(name).is_file(), name
+          Path("artifacts/manifest.json").write_text(json.dumps(sources, indent=2))
+          PY
+          python3 compiler/tools/code-quality/corpus.py artifacts/manifest.json --output artifacts/corpus \
+            --candidate "timeout 90 $PWD/compiler/target/debug/ticc -O2 -gline-tables-only -c {src} -o {out}" \
+            --reference "timeout 90 gcc -O2 -g -fcf-protection=none -std=gnu17 -c {src} -o {out}" || true
+          python3 - <<'PY'
+          import json, os, subprocess
+          from pathlib import Path
+          root = Path("artifacts")
+          sources = json.loads((root / "manifest.json").read_text())
+          rows = []
+          functions = []
+          for index, source in enumerate(sources):
+              path = root / "corpus" / str(index)
+              report_path = path / "report.json"
+              for side in ("reference", "candidate"):
+                  obj = path / (side + ".o")
+                  if obj.is_file():
+                      with (path / (side + ".reloc.asm")).open("w") as f:
+                          subprocess.run(["objdump", "-drw", str(obj)], stdout=f, check=True)
+              row = {"source": source}
+              if report_path.is_file():
+                  report = json.loads(report_path.read_text())
+                  row.update(status="COMPILED", totals=report["totals"], unattributed=report["unattributed"])
+                  for fn in report["functions"]:
+                      if fn["reference"][0] and fn["candidate"][0]:
+                          functions.append({"source":source, **fn})
+              else:
+                  row["status"] = ("REFERENCE_FAILURE" if not (path/"reference.o").exists() else "CANDIDATE_BUILD_OR_COMPARISON_FAILURE")
+              rows.append(row)
+          functions.sort(key=lambda row: -row["delta"][1])
+          (root/"pilot.json").write_text(json.dumps({"units":rows, "matched_functions_by_byte_delta":functions},indent=2))
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+              print("## LLVM SingleSource static comparison (not runtime)", file=f)
+              print("| Source | Status | GCC bytes | Native bytes |", file=f)
+              print("|---|---|---:|---:|", file=f)
+              for row in rows:
+                  totals = row.get("totals")
+                  print(f"| {Path(row['source']).parent.name}/{Path(row['source']).name} | {row['status']} | {totals[0][1] if totals else '-'} | {totals[1][1] if totals else '-'} |", file=f)
+          if not any(row["status"] == "COMPILED" for row in rows):
+              raise SystemExit("No comparable objects produced; inspect logs")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: llvm-singlesource-code-quality-pilot
+          path: artifacts/
