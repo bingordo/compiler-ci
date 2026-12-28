@@ -1,0 +1,125 @@
+name: One-shot expanded native code-quality comparison
+on:
+  push:
+    branches: ['validate/code-quality-expanded-dec28']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: 289eeecb5980ef74881fe2b5db558fdfb1f546db
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - name: Build exact native driver
+        run: |
+          set -euo pipefail
+          git -C compiler rev-parse HEAD | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$(git -C compiler rev-parse HEAD)" = "289eeecb5980ef74881fe2b5db558fdfb1f546db"
+          gcc --version
+          objdump --version
+          sed -i 's|ssh://git@github.com/bingordo/mini-c.git|https://github.com/bingordo/mini-c.git|g' compiler/tools/mini-c-driver/Cargo.toml
+          cargo build --manifest-path compiler/tools/mini-c-driver/Cargo.toml -p compiler-mini-c --bin compiler-mini-c
+      - name: Compare representative kernels and preserve all disassembly
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/expanded-quality"
+          mkdir -p "$d"
+          cat > "$d/kernels.json" <<'JSON'
+          {
+            "find": "int find(int *p,int n,int v) {\n  for(int i=0;i<n;++i)\n    if(p[i]==v)return i;\n  return -1;\n}",
+            "sum": "int sum(const int *p,int n) {\n  int s=0;\n  for(int i=0;i<n;i++) s+=p[i];\n  return s;\n}",
+            "dot": "int dot(const int *a,const int *b,int n) {\n  int s=0;\n  for(int i=0;i<n;i++) s+=a[i]*b[i];\n  return s;\n}",
+            "copy": "void copy(int *d,const int *s,int n) {\n  for(int i=0;i<n;i++) d[i]=s[i];\n}",
+            "axpy": "void axpy(int *a,const int *b,int n,int k) {\n  for(int i=0;i<n;++i) a[i]+=k*b[i];\n}",
+            "iota": "void iota(int *a,int n) {\n  for(int i=0;i<n;++i) a[i]=i;\n}",
+            "str_len": "unsigned long str_len(const char *s) {\n  unsigned long i=0;\n  while(s[i]) ++i;\n  return i;\n}",
+            "strcmp_loop": "int cmpstr(const unsigned char *a,const unsigned char *b) {\n  while(*a && *a==*b) { ++a; ++b; }\n  return (int)*a-(int)*b;\n}",
+            "max_reduce": "int max_reduce(const int *a,int n) {\n  int m=-2147483647-1;\n  for(int i=0;i<n;i++) if(a[i]>m)m=a[i];\n  return m;\n}",
+            "clamp": "int clamp(int x,int lo,int hi) {\n  if(x<lo)return lo;\n  if(x>hi)return hi;\n  return x;\n}",
+            "abs_i": "int abs_i(int x) {\n  return x<0 ? -x : x;\n}",
+            "select": "unsigned choose(unsigned a,unsigned b,unsigned c) {\n  return c ? a:b;\n}",
+            "minmax": "unsigned minmax(unsigned a,unsigned b) {\n  unsigned lo=(a<b)?a:b;\n  unsigned hi=(a<b)?b:a;\n  return hi-lo;\n}",
+            "hash_mix": "unsigned mix(unsigned x) {\n  x ^= x >> 16;\n  x *= 0x7feb352dU;\n  x ^= x >> 15;\n  x *= 0x846ca68bU;\n  return x ^ (x >> 16);\n}",
+            "rotate": "unsigned rot(unsigned x,unsigned k) {\n  k &= 31;\n  return (x<<k)|(x>>((32-k)&31));\n}",
+            "bit_extract": "unsigned field(unsigned x) {\n  return (x>>5)&255;\n}",
+            "mul_const": "int mul_const(int x) {\n  return x*13+7;\n}",
+            "divrem": "unsigned divrem(unsigned x) {\n  return (x/7) ^ (x%7);\n}",
+            "signed_div": "int sdiv(int x) {\n  return x/10;\n}",
+            "pow2_rem": "int pow2_rem(int x) {\n  return x%16;\n}",
+            "ptr_select": "int ptr_select(const int *a,const int *b,int c) {\n  return c ? *a : *b;\n}",
+            "load_reuse": "int load_reuse(const int *p) {\n  int a=p[0];\n  int b=p[1];\n  return a+b+a*b;\n}",
+            "struct_fields": "struct Pair { int a; int b; };\nint struct_fields(const struct Pair *p) {\n  return p->a*3+p->b;\n}",
+            "switch_dense": "int dispatch(int x) {\n  switch(x) {\n    case 0:return 17; case 1:return 3; case 2:return 8; case 3:return -1;\n    case 4:return 99; case 5:return 12; default:return -5;\n  }\n}",
+            "switch_sparse": "int sparse(int x) {\n  switch(x) {\n    case -101:return 7; case 13:return 5; case 97:return 2; case 10007:return 1;\n    default:return -1;\n  }\n}",
+            "call_forward": "extern int sink(int,int);\nint forward(int a,int b) {\n  return sink(a,b);\n}",
+            "fp_arith": "double fp_arith(double a,double b,double c) {\n  return a*b+c;\n}",
+            "fp_reduce": "double fp_reduce(const double *p,int n) {\n  double s=0.0;\n  for(int i=0;i<n;i++) s+=p[i];\n  return s;\n}",
+            "fp_max": "double fp_max(double a,double b) {\n  return a>b?a:b;\n}",
+            "byte_copy": "void byte_copy(unsigned char *d,const unsigned char *s,unsigned long n) {\n  for(unsigned long i=0;i<n;i++)d[i]=s[i];\n}",
+            "pointer_walk": "int pointer_walk(const int *begin,const int *end) {\n  int s=0;\n  while(begin!=end) s+=*begin++;\n  return s;\n}",
+            "row_index": "int row_index(const int *p,int i,int j) {\n  return p[i*41+j];\n}",
+            "bit_count": "unsigned bit_count(unsigned x) {\n  unsigned n=0;\n  while(x) { x&=x-1; ++n; }\n  return n;\n}"
+          }
+          JSON
+          python3 - "$d" <<'PY'
+          import json,sys
+          from pathlib import Path
+          d=Path(sys.argv[1])
+          kernels=json.loads((d/"kernels.json").read_text())
+          for name, code in kernels.items():
+              (d/(name+".c")).write_text(code+"\n")
+          (d/"manifest.json").write_text(json.dumps([name+".c" for name in kernels]))
+          PY
+          driver="$PWD/compiler/tools/mini-c-driver/target/debug/compiler-mini-c"
+          status=0
+          python3 compiler/tools/code-quality/corpus.py "$d/manifest.json" --output "$d/corpus" \
+            --reference 'gcc -O2 -fcf-protection=none -g -c {src} -o {out}' \
+            --candidate "$driver {src} -gline-tables-only --emit obj -o {out}" || status=$?
+          python3 - "$d" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import json,sys
+          from pathlib import Path
+          d=Path(sys.argv[1])
+          report=json.loads((d/"corpus/corpus.json").read_text())
+          print("Successful:", report["successful"], "Failed:",len(report["failures"]))
+          if report["report"]:
+              for r in report["report"]["units"]:
+                  print(Path(r["name"]).name, r["reference"], r["candidate"], r["delta"])
+          for f in report["failures"]:
+              print("FAIL",f["source"],(Path(f["unit"])/"run.log").read_text())
+          PY
+          # Independently confirm ordinary object's machine code matches the analysis object.
+          python3 - "$d" "$driver" <<'PY'
+          import json,sys,subprocess
+          from pathlib import Path
+          d=Path(sys.argv[1]); driver=sys.argv[2]; results={}
+          for i,name in enumerate(json.loads((d/"manifest.json").read_text())):
+              unit=d/"corpus"/str(i)
+              if not (unit/"report.json").exists(): continue
+              for side in ("reference","candidate"):
+                  with (unit/(side+".reloc.asm")).open("w") as out:
+                      subprocess.run(["objdump","-dr",str(unit/(side+".o"))],stdout=out,check=True)
+              plain=unit/"plain.o"
+              with (unit/"plain.log").open("w") as log:
+                  run=subprocess.run([driver,str(d/name),"--emit","obj","-o",str(plain)],stdout=log,stderr=log)
+              if run.returncode:
+                  results[name]="plain compilation failed"
+                  continue
+              for side,obj in (("plain",plain),("candidate",unit/"candidate.o")):
+                  subprocess.run(["objcopy","--dump-section",f".text={unit/(side+'.text')}",str(obj)],check=True)
+              results[name]="identical" if (unit/"plain.text").read_bytes()==(unit/"candidate.text").read_bytes() else "MISMATCH"
+          (d/"parity.json").write_text(json.dumps(results,indent=2))
+          if any(v!="identical" for v in results.values()): sys.exit(1)
+          PY
+          exit "$status"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: expanded-native-code-quality
+          path: ${{ runner.temp }}/expanded-quality/
+          if-no-files-found: warn
