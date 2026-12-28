@@ -1,0 +1,156 @@
+name: Cargo mutants integrated compiler pilot
+on:
+  pull_request:
+    paths: ['.github/workflows/cargo-mutants-integrated-once.yml']
+permissions:
+  contents: read
+jobs:
+  mutations:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'audit/cargo-mutants-integrated-20261226'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '1'
+      COMPILER_SHA: a777d2b25f9e2b68211a32969b57385affaaa457
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: a777d2b25f9e2b68211a32969b57385affaaa457
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - name: Record exact source and install verified cargo-mutants
+        working-directory: compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$COMPILER_SHA"
+          out="$RUNNER_TEMP/mutants-report"
+          mkdir -p "$out" "$RUNNER_TEMP/mutants-bin"
+          curl -fLsS --retry 3 https://github.com/sourcefrog/cargo-mutants/releases/download/v27.1.0/cargo-mutants-x86_64-unknown-linux-gnu.tar.gz -o "$RUNNER_TEMP/mutants.tar.gz"
+          echo "dfe6dc37d0342c891d2829b5a695aa57c2d0edecef7e7d0399a30cc6e206411e  $RUNNER_TEMP/mutants.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/mutants.tar.gz" -C "$RUNNER_TEMP/mutants-bin"
+          bin="$(find "$RUNNER_TEMP/mutants-bin" -type f -name cargo-mutants -print -quit)"
+          test -x "$bin"
+          dirname "$bin" >> "$GITHUB_PATH"
+          "$bin" mutants --version | tee "$out/version.txt"
+          git rev-parse HEAD | tee "$out/compiler-sha.txt"
+          rustc --version | tee "$out/rustc.txt"
+          cargo --version | tee "$out/cargo.txt"
+          df -h . "$RUNNER_TEMP"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.100
+      - name: Install native integration prerequisites
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gdb qemu-user gcc-aarch64-linux-gnu gcc-riscv64-linux-gnu libc6-dev-arm64-cross libc6-dev-riscv64-cross z3
+          cargo nextest --version
+          as --version | head -1
+          for target in aarch64-linux-gnu riscv64-linux-gnu; do
+            test -f "$($target-gcc -print-file-name=crt1.o)"
+          done
+      - uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.CI_KEY }}
+      - name: Prefetch locked private and public dependencies
+        working-directory: compiler
+        run: |
+          bash tools/configure_github_ssh_host.sh
+          cargo fetch --locked
+      - name: Record GNU assembler oracle prerequisites
+        working-directory: compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/mutants-report"
+          # Keep the complete baseline even when an oracle prerequisite is
+          # absent; retain its exact diagnostic separately from compiler tests.
+          set +e
+          python3 tools/probe_binutils.py --json "$out/binutils-probe.json"
+          result=$?
+          set -e
+          echo "$result" > "$out/binutils-probe-status.txt"
+          echo "GNU assembler prerequisite probe exit status: $result" >> "$GITHUB_STEP_SUMMARY"
+      - name: Consolidate registered integrated tests and enumerate entire workspace
+        working-directory: compiler
+        run: |
+          set -euo pipefail
+          unset SSH_AUTH_SOCK SSH_AGENT_PID
+          export CARGO_NET_OFFLINE=true
+          out="$RUNNER_TEMP/mutants-report"
+          python3 tools/consolidate_core_tests.py compiler-ir compiler-opt compiler-backend compiler-backend-x86 compiler-backend-aarch64 compiler-backend-riscv64 compiler-backend-wasm compiler-lto-plugin-core compiler | tee "$out/consolidation.log"
+          git diff -- '*.toml' > "$out/manifest-consolidation.diff"
+          # A dirty checkout deliberately fails the compiler's module provenance
+          # contract. Commit only the audited harness manifest edits locally;
+          # never alter or spoof provenance for source changes.
+          python3 - <<'PY'
+          import subprocess
+          paths = subprocess.check_output(['git', 'diff', '--name-only', '-z']).split(b'\0')
+          assert all(not p or p == b'Cargo.toml' or p.endswith(b'/Cargo.toml') for p in paths), paths
+          PY
+          if ! git diff --quiet; then
+            git add -u
+            git -c user.name='Mutation audit' -c user.email='mutation-audit@example.invalid' commit -m 'Local manifest-only integrated test harness'
+          fi
+          test -z "$(git status --porcelain --untracked-files=no)"
+          git rev-parse HEAD | tee "$out/harness-sha.txt"
+          cargo metadata --locked --offline --no-deps --format-version 1 > "$out/workspace.json"
+          cargo mutants --workspace --no-shuffle --list --json > "$out/all-mutants.json"
+          # Round-robin distributes the pilot across the entire plan, rather
+          # than repeatedly sampling the start of one crate.
+          shards="$(python3 -c 'import json,sys; a=json.load(open(sys.argv[1])); assert isinstance(a,list) and a; print(max(1,(len(a)+11)//12))' "$out/all-mutants.json")"
+          echo "MUTANT_SHARD=0/$shards" >> "$GITHUB_ENV"
+          echo "0/$shards" > "$out/shard.txt"
+          cargo mutants --workspace --no-shuffle --sharding=round-robin --shard "0/$shards" --list --json > "$out/selected-mutants.json"
+          python3 -c 'import json,sys; a=json.load(open(sys.argv[1])); b=json.load(open(sys.argv[2])); assert 0<len(b)<=12; print(f"Planned {len(a)} mutants; selected {len(b)} for pilot")' "$out/all-mutants.json" "$out/selected-mutants.json" | tee "$out/plan-count.txt"
+          cat "$out/plan-count.txt" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cargo-mutants-plan
+          path: ${{ runner.temp }}/mutants-report/
+      - name: Run complete clean baseline against entire integrated Rust workspace
+        timeout-minutes: 120
+        working-directory: compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset SSH_AUTH_SOCK SSH_AGENT_PID
+          export CARGO_NET_OFFLINE=true
+          out="$RUNNER_TEMP/mutants-report"
+          test -z "$(git status --porcelain --untracked-files=no)"
+          # Do not execute dirty-tree mutants yet: the module composer rejects
+          # dirty build identities, which would produce false killed mutants.
+          # Preserve the ordinary shared timeouts and the complete test set.
+          args=(run --workspace --lib --tests --locked --offline --config-file ci/nextest.toml --no-fail-fast --color never)
+          printf '%q ' cargo nextest "${args[@]}" > "$out/command.txt"
+          printf '\n' >> "$out/command.txt"
+          set +e
+          cargo nextest "${args[@]}" 2>&1 | tee "$out/run.log"
+          result="${PIPESTATUS[0]}"
+          set -e
+          echo "$result" > "$out/exit-status.txt"
+          exit "$result"
+      - name: Report available baseline outcomes
+        if: always()
+        run: |
+          out="$RUNNER_TEMP/mutants-report"
+          for file in caught missed timeout unviable; do
+            p="$out/mutants.out/$file.txt"
+            if [[ -f "$p" ]]; then
+              echo "$file: $(wc -l < "$p")" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+          if [[ -f "$out/exit-status.txt" ]]; then
+            echo "nextest baseline exit status: $(cat "$out/exit-status.txt")" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cargo-mutants-results
+          path: ${{ runner.temp }}/mutants-report/
