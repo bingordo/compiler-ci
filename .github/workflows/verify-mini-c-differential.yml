@@ -329,7 +329,7 @@ jobs:
     needs: differential
     if: ${{ needs.differential.result == 'success' && needs.differential.outputs.compiler_sha != '' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 100
+    timeout-minutes: 180
     container:
       image: ghcr.io/edgcpp/ci-runner@sha256:14b3948c2ce12cfa5472e5a6c468393d15426f3a67685cc35d830ea5db2acdf8
     defaults:
@@ -469,6 +469,110 @@ jobs:
             --work-dir "$RUNNER_TEMP/gcc-shared-abi" --all-compat --include-return-probes --include-argument-probes --include-all-layout --extended-layout --layout-batches 0 --include-bitfield-execute \
             --compiler-sha "$(git -C compiler rev-parse HEAD)" \
             --required compiler/tests/gcc/gcc_compat_required_returns.json
+      - name: Run original GCC g++.dg/compat C++ ABI corpus with EDG
+        run: |
+          source edgcpp/build/gcc-release/environment.sh
+          checkout="$RUNNER_TEMP/gcc-compat-source"
+          python3 - <<'PY'
+          import json, os, subprocess
+          from pathlib import Path
+          parts = [int(x) for x in subprocess.check_output(
+              ["g++", "-dumpfullversion", "-dumpversion"], text=True).strip().split(".")]
+          parts += [0] * (3 - len(parts))
+          version = str(parts[0] * 10000 + parts[1] * 100 + parts[2])
+          probe = subprocess.run(
+              ["g++", "-std=gnu++17", "-v", "-E", "-x", "c++", "/dev/null"],
+              capture_output=True, text=True, check=True,
+          )
+          lines = probe.stderr.splitlines()
+          start = lines.index("#include <...> search starts here:") + 1
+          end = lines.index("End of search list.")
+          includes = []
+          for line in lines[start:end]:
+              directory = line.strip()
+              if directory and Path(directory).is_dir():
+                  includes.append(f"-I{directory}")
+          root = Path(os.environ["RUNNER_TEMP"]) / "gcc-compat-source" / "gcc/testsuite/g++.dg/compat"
+          driver = str(Path("compiler/tools/edg-driver/target/debug/compiler-edg-driver").resolve())
+          flag_map = {
+              "-std=c++98": "--c++03",
+              "-std=c++03": "--c++03",
+              "-std=c++11": "--c++11",
+              "-std=c++14": "--c++14",
+              "-std=c++17": "--c++17",
+              "-std=c++20": "--c++20",
+              "-std=c++23": "--c++23",
+              "-std=gnu++17": "--c++17",
+              "-ansi": "--c++03",
+              "-O": None,
+              "-O0": None,
+              "-O1": None,
+              "-O2": None,
+              "-O3": None,
+              "-Os": None,
+              "-w": None,
+              "-Wno-abi": None,
+              "-Wno-psabi": None,
+              "-pedantic-errors": None,
+              "-funsigned-bitfields": None,
+              "-fsigned-bitfields": None,
+              "-fno-common": None,
+              "-mavx": None,
+              "-mno-mmx": None,
+          }
+          Path(os.environ["RUNNER_TEMP"], "gpp-compat-adapters.json").write_text(json.dumps({
+              "edg": {
+                  "argv": [driver, "{object}", "--g++", "--no_strict_gnu",
+                           "--gnu_version", version, *includes, f"-I{root}", "{flags}"],
+                  "flag_map": flag_map,
+              }
+          }, indent=2))
+          PY
+          timeout --signal=TERM --kill-after=10s 90m python3 compiler/tests/gcc/gpp_compat_runner.py \
+            "$checkout" --compiler g++ --generator-cc gcc \
+            --adapters "$RUNNER_TEMP/gpp-compat-adapters.json" \
+            --work-dir "$RUNNER_TEMP/edg-gpp-abi" \
+            --output "$RUNNER_TEMP/edg-gpp-abi/report.json" --layout-count 3000
+          python3 - <<'PY'
+          import json, os
+          from collections import Counter
+          from pathlib import Path
+          report = json.loads((Path(os.environ["RUNNER_TEMP"]) / "edg-gpp-abi/report.json").read_text())
+          cases = report["cases"]
+          case_status = Counter(case["status"] for case in cases)
+          builds = Counter()
+          directions = Counter()
+          for case in cases:
+              edg = case.get("frontends", {}).get("edg")
+              if not edg:
+                  continue
+              builds.update(role["status"] for role in edg["builds"].values())
+              directions.update(direction["status"] for direction in edg["directions"].values())
+          reference_failures = sum(
+              count for status, count in case_status.items()
+              if status.startswith("REFERENCE_") and status != "REFERENCE_PASS"
+          )
+          summary = (
+              f"g++.dg/compat C++ ABI: {len(cases)} triads "
+              f"(generated {report['layout_generated']}), cases {dict(case_status)}, "
+              f"EDG builds {dict(builds)}, directions {dict(directions)}, "
+              f"reference failures {reference_failures}"
+          )
+          print(summary)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as handle:
+              handle.write("\n" + summary + "\n")
+          if reference_failures:
+              raise SystemExit(1)
+          PY
+      - name: Preserve g++.dg/compat C++ ABI report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: edg-gpp-compat-abi
+          path: ${{ runner.temp }}/edg-gpp-abi/report.json
+          if-no-files-found: ignore
+          retention-days: 14
+
       - name: Preserve both frontend ABI reports
         if: always()
         uses: actions/upload-artifact@v4
