@@ -14,12 +14,12 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_INCREMENTAL: '1'
-      COMPILER_SHA: a3025f71deffe2fd1b4f184f057315311b01ffde
+      COMPILER_SHA: 5fc05cf9c90efba891245c58831b2263d7acc590
     steps:
       - uses: actions/checkout@v4
         with:
           repository: bingordo/compiler
-          ref: a3025f71deffe2fd1b4f184f057315311b01ffde
+          ref: 5fc05cf9c90efba891245c58831b2263d7acc590
           path: compiler
           ssh-key: ${{ secrets.CI_KEY }}
           persist-credentials: false
@@ -48,8 +48,12 @@ jobs:
       - name: Install native integration prerequisites
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends gdb qemu-user gcc-aarch64-linux-gnu gcc-riscv64-linux-gnu z3
+          sudo apt-get install -y --no-install-recommends gdb qemu-user gcc-aarch64-linux-gnu gcc-riscv64-linux-gnu libc6-dev-arm64-cross libc6-dev-riscv64-cross z3
           cargo nextest --version
+          as --version | head -1
+          for target in aarch64-linux-gnu riscv64-linux-gnu; do
+            test -f "$($target-gcc -print-file-name=crt1.o)"
+          done
       - uses: webfactory/ssh-agent@v0.9.0
         with:
           ssh-private-key: ${{ secrets.CI_KEY }}
@@ -67,6 +71,20 @@ jobs:
           out="$RUNNER_TEMP/mutants-report"
           python3 tools/consolidate_core_tests.py compiler-ir compiler-opt compiler-backend compiler-backend-x86 compiler-backend-aarch64 compiler-backend-riscv64 compiler-backend-wasm compiler-lto-plugin-core compiler | tee "$out/consolidation.log"
           git diff -- '*.toml' > "$out/manifest-consolidation.diff"
+          # A dirty checkout deliberately fails the compiler's module provenance
+          # contract. Commit only the audited harness manifest edits locally;
+          # never alter or spoof provenance for source changes.
+          python3 - <<'PY'
+          import subprocess
+          paths = subprocess.check_output(['git', 'diff', '--name-only', '-z']).split(b'\0')
+          assert all(not p or p == b'Cargo.toml' or p.endswith(b'/Cargo.toml') for p in paths), paths
+          PY
+          if ! git diff --quiet; then
+            git add -u
+            git -c user.name='Mutation audit' -c user.email='mutation-audit@example.invalid' commit -m 'Local manifest-only integrated test harness'
+          fi
+          test -z "$(git status --porcelain --untracked-files=no)"
+          git rev-parse HEAD | tee "$out/harness-sha.txt"
           cargo metadata --locked --offline --no-deps --format-version 1 > "$out/workspace.json"
           cargo mutants --workspace --no-shuffle --list --json > "$out/all-mutants.json"
           # Round-robin distributes the pilot across the entire plan, rather
@@ -82,8 +100,8 @@ jobs:
         with:
           name: cargo-mutants-plan
           path: ${{ runner.temp }}/mutants-report/
-      - name: Run baseline and selected mutants against entire integrated Rust workspace
-        timeout-minutes: 300
+      - name: Run complete clean baseline against entire integrated Rust workspace
+        timeout-minutes: 120
         working-directory: compiler
         shell: bash
         run: |
@@ -91,21 +109,20 @@ jobs:
           unset SSH_AUTH_SOCK SSH_AGENT_PID
           export CARGO_NET_OFFLINE=true
           out="$RUNNER_TEMP/mutants-report"
-          # Single in-place worker on disposable hosted checkout avoids
-          # duplicating large compiler build trees. Cargo/nextest retain
-          # normal internal parallelism. Never skip the clean baseline.
-          args=(--workspace --test-workspace=true --test-tool=nextest --in-place --no-shuffle --sharding=round-robin --shard "$MUTANT_SHARD" --build-timeout-multiplier=3 --timeout-multiplier=3 --minimum-test-timeout=120 --output "$out" --cargo-arg=--lib --cargo-arg=--tests --cargo-arg=--locked -- --config-file ci/nextest.toml --no-fail-fast --color never)
-          printf '%q ' cargo mutants "${args[@]}" > "$out/command.txt"
+          test -z "$(git status --porcelain --untracked-files=no)"
+          # Do not execute dirty-tree mutants yet: the module composer rejects
+          # dirty build identities, which would produce false killed mutants.
+          # Preserve the ordinary shared timeouts and the complete test set.
+          args=(run --workspace --lib --tests --locked --offline --config-file ci/nextest.toml --no-fail-fast --color never)
+          printf '%q ' cargo nextest "${args[@]}" > "$out/command.txt"
           printf '\n' >> "$out/command.txt"
           set +e
-          cargo mutants "${args[@]}" 2>&1 | tee "$out/run.log"
+          cargo nextest "${args[@]}" 2>&1 | tee "$out/run.log"
           result="${PIPESTATUS[0]}"
           set -e
           echo "$result" > "$out/exit-status.txt"
-          # Missed mutants intentionally cause nonzero status, but retain it
-          # unchanged to distinguish from clean, failed baseline or errors.
           exit "$result"
-      - name: Report available mutation outcomes
+      - name: Report available baseline outcomes
         if: always()
         run: |
           out="$RUNNER_TEMP/mutants-report"
@@ -116,7 +133,7 @@ jobs:
             fi
           done
           if [[ -f "$out/exit-status.txt" ]]; then
-            echo "cargo-mutants exit status: $(cat "$out/exit-status.txt")" >> "$GITHUB_STEP_SUMMARY"
+            echo "nextest baseline exit status: $(cat "$out/exit-status.txt")" >> "$GITHUB_STEP_SUMMARY"
           fi
       - uses: actions/upload-artifact@v4
         if: always()
