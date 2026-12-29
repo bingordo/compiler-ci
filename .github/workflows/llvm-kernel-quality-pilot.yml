@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: bingordo/compiler
-          ref: e0d81f76980153ca0f09deefb44ebd131545fb16
+          ref: e1b5f48d21163c605e4e1d8ec28217b044533b8a
           path: compiler
           ssh-key: ${{ secrets.CI_KEY }}
           persist-credentials: false
@@ -33,10 +33,10 @@ jobs:
           git -C llvm-test-suite remote add origin https://github.com/llvm/llvm-test-suite.git
           git -C llvm-test-suite -c protocol.version=2 fetch --depth=1 --filter=blob:none origin 3459fcc92182642b087a0c224654e4094fe8cc31
           git -C llvm-test-suite sparse-checkout init --cone
-          git -C llvm-test-suite sparse-checkout set SingleSource/Benchmarks/Stanford SingleSource/Benchmarks/Shootout SingleSource/Benchmarks/Misc
+          git -C llvm-test-suite sparse-checkout set SingleSource/Benchmarks/Stanford SingleSource/Benchmarks/Shootout SingleSource/Benchmarks/Misc SingleSource/Benchmarks/McGill SingleSource/Benchmarks/BenchmarkGame SingleSource/Benchmarks/CoyoteBench SingleSource/Benchmarks/Dhrystone
           git -C llvm-test-suite checkout --detach FETCH_HEAD
           test "$(git -C llvm-test-suite rev-parse HEAD)" = 3459fcc92182642b087a0c224654e4094fe8cc31
-          test "$(git -C compiler rev-parse HEAD)" = e0d81f76980153ca0f09deefb44ebd131545fb16
+          test "$(git -C compiler rev-parse HEAD)" = e1b5f48d21163c605e4e1d8ec28217b044533b8a
           { git -C compiler rev-parse HEAD; git -C llvm-test-suite rev-parse HEAD; gcc --version; compiler/target/debug/ticc --help; } > artifacts/provenance.txt 2>&1
       - name: Compare unmodified C kernels
         run: |
@@ -51,6 +51,9 @@ jobs:
               "Misc": "evalloop fp-convert lowercase matmul_f64_4x4 revertBits mandel-2 ReedSolomon fbench ffbench flops-1 flops-2 flops-3 flops-4 flops-5 flops-6 flops-7 flops-8 flops himenobmtxpa mandel oourafft perlin pi richards_benchmark salsa20 whetstone dt",
           }
           sources = [str(root / group / (name + ".c")) for group, names in groups.items() for name in names.split()]
+          for group in ("McGill", "BenchmarkGame", "BenchmarkGame/Large", "CoyoteBench", "Dhrystone"):
+              sources.extend(str(path) for path in sorted((root/group).glob("*.c")))
+          assert len(set(sources)) == len(sources)
           for name in sources:
               assert Path(name).is_file(), name
           Path("artifacts/manifest.json").write_text(json.dumps(sources, indent=2))
@@ -110,12 +113,13 @@ jobs:
               "ackermann": ["4"], "ary3": ["1000"], "fib2": ["20"],
               "lists": ["2"], "matrix": ["2"], "nestedloop": ["5"],
               "sieve": ["1"], "strcat": ["1000"], "hello": [], "revertBits": [],
+              "richards_benchmark": [], "salsa20": [], "queens": ["8"],
           }
           results = []
           def launch(argv, output, error, timeout):
               with output.open("wb") as out, error.open("wb") as err:
                   try:
-                      p = subprocess.run(argv,stdout=out,stderr=err,timeout=timeout)
+                      p = subprocess.run(argv,stdin=subprocess.DEVNULL,stdout=out,stderr=err,timeout=timeout)
                       return p.returncode
                   except subprocess.TimeoutExpired:
                       return "TIMEOUT"
@@ -131,7 +135,17 @@ jobs:
                   continue
               for side in ("reference","candidate"):
                   binary=unit/(side+".exe")
-                  link=launch(["gcc","-no-pie",str(unit/(side+".o")),"-lm","-o",str(binary)],unit/(side+".link.out"),unit/(side+".link.err"),20)
+                  obj=unit/(side+".o")
+                  if name in ("richards_benchmark","salsa20"):
+                      obj=unit/(side+".small.o")
+                      driver=["gcc","-O2","-std=gnu17","-fcf-protection=none"] if side=="reference" else [str(Path("compiler/target/debug/ticc").resolve()),"-O2","-g0"]
+                      cmd=[*driver,"-DSMALL_PROBLEM_SIZE","-c",source,"-o",str(obj)]
+                      row[side+"_small_command"]=cmd
+                      rc=launch(cmd,unit/(side+".small.out"),unit/(side+".small.err"),90)
+                      row[side+"_small_build"]=rc
+                      if rc!=0:
+                          continue
+                  link=launch(["gcc","-no-pie",str(obj),"-lm","-o",str(binary)],unit/(side+".link.out"),unit/(side+".link.err"),20)
                   row[side+"_link"]=link
                   if link == 0:
                       row[side+"_run"]=launch([str(binary.resolve()),*args_by_name[name]],unit/(side+".stdout"),unit/(side+".stderr"),20)
