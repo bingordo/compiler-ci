@@ -47,8 +47,8 @@ jobs:
           root = Path.cwd() / "llvm-test-suite/SingleSource/Benchmarks"
           groups = {
               "Stanford": "Bubblesort FloatMM Oscar Perm Puzzle Queens Quicksort RealMM Towers Treesort IntMM",
-              "Shootout": "ackermann ary3 fib2 hash heapsort lists matrix nestedloop random sieve strcat hello",
-              "Misc": "evalloop fp-convert lowercase matmul_f64_4x4 revertBits mandel-2",
+              "Shootout": "ackermann ary3 fib2 hash heapsort lists matrix nestedloop random sieve strcat hello methcall objinst",
+              "Misc": "evalloop fp-convert lowercase matmul_f64_4x4 revertBits mandel-2 ReedSolomon fbench ffbench flops-1 flops-2 flops-3 flops-4 flops-5 flops-6 flops-7 flops-8 flops himenobmtxpa mandel oourafft perlin pi richards_benchmark salsa20 whetstone dt",
           }
           sources = [str(root / group / (name + ".c")) for group, names in groups.items() for name in names.split()]
           for name in sources:
@@ -94,6 +94,67 @@ jobs:
                   print(f"| {Path(row['source']).parent.name}/{Path(row['source']).name} | {row['status']} | {totals[0][1] if totals else '-'} | {totals[1][1] if totals else '-'} |", file=f)
           if not any(row["status"] == "COMPILED" for row in rows):
               raise SystemExit("No comparable objects produced; inspect logs")
+          PY
+      - name: Execute initial integer cases against independent GCC objects
+        if: always()
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, subprocess
+          from pathlib import Path
+          root = Path("artifacts")
+          manifest = json.loads((root/"manifest.json").read_text())
+          args_by_name = {
+              "Bubblesort": [], "Perm": [], "Puzzle": [], "Queens": [],
+              "Quicksort": [], "Towers": [], "Treesort": [], "IntMM": [],
+              "ackermann": ["4"], "ary3": ["1000"], "fib2": ["20"],
+              "lists": ["2"], "matrix": ["2"], "nestedloop": ["5"],
+              "sieve": ["1"], "strcat": ["1000"], "hello": [], "revertBits": [],
+          }
+          results = []
+          def launch(argv, output, error, timeout):
+              with output.open("wb") as out, error.open("wb") as err:
+                  try:
+                      p = subprocess.run(argv,stdout=out,stderr=err,timeout=timeout)
+                      return p.returncode
+                  except subprocess.TimeoutExpired:
+                      return "TIMEOUT"
+          for i, source in enumerate(manifest):
+              name = Path(source).stem
+              if name not in args_by_name:
+                  continue
+              unit = root/"corpus"/str(i)
+              row = {"source":source,"arguments":args_by_name[name]}
+              results.append(row)
+              if not all((unit/(side+".o")).exists() for side in ("reference","candidate")):
+                  row["status"]="BUILD_FAILURE"
+                  continue
+              for side in ("reference","candidate"):
+                  binary=unit/(side+".exe")
+                  link=launch(["gcc","-no-pie",str(unit/(side+".o")),"-lm","-o",str(binary)],unit/(side+".link.out"),unit/(side+".link.err"),20)
+                  row[side+"_link"]=link
+                  if link == 0:
+                      row[side+"_run"]=launch([str(binary.resolve()),*args_by_name[name]],unit/(side+".stdout"),unit/(side+".stderr"),20)
+                      row[side+"_sha256"]=hashlib.sha256((unit/(side+".stdout")).read_bytes()).hexdigest()
+              if row.get("reference_link") != 0:
+                  row["status"]="REFERENCE_LINK_FAILURE"
+              elif row.get("candidate_link") != 0:
+                  row["status"]="CANDIDATE_LINK_FAILURE"
+              elif row.get("reference_run") != 0:
+                  row["status"]="REFERENCE_RUNTIME_FAILURE"
+              elif row.get("candidate_run") != 0:
+                  row["status"]="CANDIDATE_RUNTIME_FAILURE"
+              elif (unit/"reference.stdout").read_bytes() != (unit/"candidate.stdout").read_bytes() or (unit/"reference.stderr").read_bytes() != (unit/"candidate.stderr").read_bytes():
+                  row["status"]="OUTPUT_MISMATCH"
+              elif not (unit/"reference.stdout").stat().st_size:
+                  row["status"]="EXIT_PARITY_ONLY"
+              else:
+                  row["status"]="OUTPUT_PARITY"
+          (root/"execution.json").write_text(json.dumps(results,indent=2))
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+              print("## Correctness smoke checks (not timings)",file=f)
+              for row in results:
+                  print(f"- {Path(row['source']).name}: {row['status']}",file=f)
           PY
       - uses: actions/upload-artifact@v4
         if: always()
