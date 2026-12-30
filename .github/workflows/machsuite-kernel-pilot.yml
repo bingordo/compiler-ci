@@ -1,0 +1,137 @@
+name: MachSuite kernel-only comparison pilot
+on:
+  push:
+    branches: ['validate/machsuite-kernels-dec30']
+    paths: ['.github/workflows/machsuite-kernel-pilot.yml']
+permissions:
+  contents: read
+jobs:
+  comparison:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: c76b1c83d3c84bfb0a1fcddc8b9f96d59106362f
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.CI_KEY }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: compiler -> target
+      - name: Build driver
+        run: cargo build --manifest-path compiler/Cargo.toml -p compiler --bin ticc
+      - name: Fetch upstream benchmark sources
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          git init machsuite
+          git -C machsuite remote add origin https://github.com/breagen/MachSuite.git
+          git -C machsuite fetch --depth=1 origin 6236e593012cb86b0d2f08d9fb9ba0411ff989b4
+          git -C machsuite checkout --detach FETCH_HEAD
+          test "$(git -C machsuite rev-parse HEAD)" = 6236e593012cb86b0d2f08d9fb9ba0411ff989b4
+          test "$(git -C compiler rev-parse HEAD)" = c76b1c83d3c84bfb0a1fcddc8b9f96d59106362f
+          { git -C compiler rev-parse HEAD; git -C machsuite rev-parse HEAD; gcc --version; } > artifacts/provenance.txt
+      - name: Compare unmodified kernel objects with an independent GCC harness
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, shlex, shutil, subprocess, sys
+          P=pathlib.Path
+          root=P.cwd()
+          upstream=root/"machsuite"
+          out=root/"artifacts"
+          driver=root/"compiler/target/debug/ticc"
+          corpus=root/"compiler/tools/code-quality/corpus.py"
+          common=upstream/"common"
+          gcc=["gcc","-O2","-g0","-std=gnu17","-fcf-protection=none","-I"+str(common)]
+          cases=[("sort/merge","sort"),("sort/radix","sort"),("bfs/queue","bfs"),("kmp/kmp","kmp"),("gemm/blocked","gemm"),("stencil/stencil2d","stencil")]
+          def sha(p):
+              return hashlib.sha256(p.read_bytes()).hexdigest()
+          def run(cmd,cwd,log,limit=60):
+              with log.open("wb") as stdout, log.with_suffix(".err").open("wb") as stderr:
+                  try:
+                      return subprocess.run(cmd,cwd=cwd,stdin=subprocess.DEVNULL,stdout=stdout,stderr=stderr,timeout=limit).returncode
+                  except subprocess.TimeoutExpired:
+                      return "TIMEOUT"
+          shared=[]
+          for name in ("support","harness"):
+              obj=out/(name+".o")
+              rc=run([*gcc,"-c",str(common/(name+".c")),"-o",str(obj)],root,out/(name+".log"))
+              if rc!=0:
+                  raise SystemExit("GCC harness compile failed: "+name)
+              shared.append(str(obj))
+          rows=[]
+          for case,kernel in cases:
+              src=upstream/case
+              dest=out/case
+              dest.mkdir(parents=True)
+              source=src/(kernel+".c")
+              row={"case":case,"kernel":str(source.relative_to(upstream)),"source_sha256":sha(source),"inputs":{n:sha(src/n) for n in ("input.data","check.data")}}
+              rows.append(row)
+              manifest=dest/"manifest.json"
+              manifest.write_text(json.dumps([str(source)]))
+              ref=[*gcc,"-c","{src}","-o","{out}"]
+              cand=[str(driver),"-O2","-g0","-I"+str(common),"-c","{src}","-o","{out}"]
+              rc=run([sys.executable,str(corpus),str(manifest),"--static-only","--output",str(dest/"corpus"),"--reference",shlex.join(ref),"--candidate",shlex.join(cand)],root,dest/"corpus.log",120)
+              unit=dest/"corpus/0"
+              if not (unit/"reference.o").is_file():
+                  row["status"]="REFERENCE_BUILD_FAILURE"
+                  continue
+              if not (unit/"candidate.o").is_file():
+                  row["status"]="CANDIDATE_BUILD_FAILURE"
+                  continue
+              if rc!=0 or not (unit/"report.json").is_file():
+                  row["status"]="COMPARISON_ERROR"
+                  continue
+              report=json.loads((unit/"report.json").read_text())
+              assert report["mode"]=="static"
+              row["totals"]=report["totals"]
+              local=dest/"local_support.o"
+              if run([*gcc,"-c",str(src/"local_support.c"),"-o",str(local)],root,dest/"local-support.log")!=0:
+                  row["status"]="REFERENCE_HARNESS_FAILURE"
+                  continue
+              for side in ("reference","candidate"):
+                  obj=unit/(side+".o")
+                  run(["objdump","-drw",str(obj)],root,unit/(side+".reloc.asm"))
+                  exe=dest/(side+".exe")
+                  link=run(["gcc","-no-pie",str(obj),str(local),*shared,"-lm","-o",str(exe)],root,dest/(side+".link.log"))
+                  row[side+"_link"]=link
+                  if link!=0:
+                      continue
+                  cwd=dest/side
+                  cwd.mkdir()
+                  for name in ("input.data","check.data"):
+                      shutil.copy2(src/name,cwd/name)
+                  row[side+"_exit"]=run([str(exe),"input.data","check.data"],cwd,cwd/"stdout.log",30)
+                  if (cwd/"output.data").is_file():
+                      row[side+"_output"]=sha(cwd/"output.data")
+              if row.get("reference_link")!=0:
+                  row["status"]="REFERENCE_LINK_FAILURE"
+              elif row.get("candidate_link")!=0:
+                  row["status"]="CANDIDATE_LINK_FAILURE"
+              elif row.get("reference_exit")!=0 or not row.get("reference_output"):
+                  row["status"]="REFERENCE_CHECK_FAILURE"
+              elif row.get("candidate_exit")!=0 or not row.get("candidate_output"):
+                  row["status"]="CANDIDATE_CHECK_FAILURE"
+              elif row["reference_output"]!=row["candidate_output"]:
+                  row["status"]="OUTPUT_DIFFERENCE_BOTH_CHECKS_PASS"
+              else:
+                  row["status"]="OUTPUT_PARITY"
+          (out/"machsuite.json").write_text(json.dumps(rows,indent=2))
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+              print("MachSuite kernel-only (GCC harness):",file=f)
+              for row in rows:
+                  print(row["case"],row["status"],row.get("totals"),file=f)
+          if any(r["status"]=="COMPARISON_ERROR" for r in rows) or not any("totals" in r for r in rows):
+              raise SystemExit("Comparison infrastructure failure or no comparable kernels")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: machsuite-kernel-pilot
+          path: artifacts/
