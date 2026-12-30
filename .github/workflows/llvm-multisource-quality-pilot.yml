@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: bingordo/compiler
-          ref: 6894b898cb2c53a24c5ed172ff9801d5c1e05560
+          ref: 17316deac82b64972cc9a96cc12e0292565143ee
           path: compiler
           ssh-key: ${{ secrets.CI_KEY }}
           persist-credentials: false
@@ -33,9 +33,9 @@ jobs:
           git -C llvm-test-suite remote add origin https://github.com/llvm/llvm-test-suite.git
           git -C llvm-test-suite -c protocol.version=2 fetch --depth=1 --filter=blob:none origin 3459fcc92182642b087a0c224654e4094fe8cc31
           git -C llvm-test-suite sparse-checkout init --cone
-          git -C llvm-test-suite sparse-checkout set MultiSource/Benchmarks/BitBench MultiSource/Benchmarks/Olden
+          git -C llvm-test-suite sparse-checkout set MultiSource/Benchmarks/MiBench/automotive-bitcount MultiSource/Benchmarks/MiBench/network-dijkstra MultiSource/Benchmarks/MiBench/office-stringsearch MultiSource/Benchmarks/MiBench/automotive-basicmath MultiSource/Benchmarks/Ptrdist/ft MultiSource/Benchmarks/Ptrdist/ks MultiSource/Benchmarks/VersaBench/bmm MultiSource/Benchmarks/VersaBench/8b10b
           git -C llvm-test-suite checkout --detach FETCH_HEAD
-          test "$(git -C compiler rev-parse HEAD)" = 6894b898cb2c53a24c5ed172ff9801d5c1e05560
+          test "$(git -C compiler rev-parse HEAD)" = 17316deac82b64972cc9a96cc12e0292565143ee
           test "$(git -C llvm-test-suite rev-parse HEAD)" = 3459fcc92182642b087a0c224654e4094fe8cc31
           { git -C compiler rev-parse HEAD; git -C llvm-test-suite rev-parse HEAD; gcc --version; } > artifacts/provenance.txt
       - name: Compare and execute upstream MultiSource programs
@@ -51,16 +51,14 @@ jobs:
           corpus=root/"compiler/tools/code-quality/corpus.py"
           # Upstream CMake RUN_OPTIONS; select small variants where defined.
           groups=[
-              ("BitBench","drop3",["input-file"],[]),
-              ("BitBench","five11",["input-file"],[]),
-              ("BitBench","uuencode",["input.txt"],[]),
-              ("BitBench","uudecode",["input-file"],[]),
-              ("Olden","bisort",["700000"],["-DTORONTO"]),
-              ("Olden","em3d",["256","250","35"],["-DTORONTO"]),
-              ("Olden","health",["8","15","1"],["-DTORONTO"]),
-              ("Olden","mst",["1000"],["-DTORONTO"]),
-              ("Olden","perimeter",["9"],["-DTORONTO"]),
-              ("Olden","treeadd",["20"],["-DTORONTO"]),
+              ("MiBench","automotive-bitcount",["1125000"],[],[]),
+              ("MiBench","network-dijkstra",["input.dat"],[],["input.dat"]),
+              ("MiBench","office-stringsearch",[],[],[]),
+              ("MiBench","automotive-basicmath",[],[],[]),
+              ("Ptrdist","ft",["1500","100000"],[],[]),
+              ("Ptrdist","ks",["KL-4.in"],[],["KL-4.in"]),
+              ("VersaBench","bmm",["128","32"],[],[]),
+              ("VersaBench","8b10b",["input.txt","2000"],[],["input.txt"]),
           ]
           def sha(path):
               return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -71,9 +69,10 @@ jobs:
                   except subprocess.TimeoutExpired:
                       return "TIMEOUT"
           def files(cwd,input_hashes):
-              return {str(p.relative_to(cwd)):sha(p) for p in sorted(cwd.rglob("*")) if p.is_file() and input_hashes.get(str(p.relative_to(cwd))) != sha(p)}
+              current={str(p.relative_to(cwd)):sha(p) for p in sorted(cwd.rglob("*")) if p.is_file()}
+              return {**{name:digest for name,digest in current.items() if input_hashes.get(name)!=digest}, **{name:None for name in input_hashes if name not in current}}
           results=[]
-          for group,name,args,flags in groups:
+          for group,name,args,flags,inputs in groups:
               src=upstream/group/name
               dest=out/group/name
               dest.mkdir(parents=True)
@@ -84,8 +83,8 @@ jobs:
               ref=["timeout","90","gcc","-O2","-g","-fcf-protection=none","-std=gnu17",*flags,"-c","{src}","-o","{out}"]
               cand=["timeout","90",str(ticc),"-O2","-g0",*flags,"-c","{src}","-o","{out}"]
               cmd=[sys.executable,str(corpus),str(manifest),"--output",str(dest/"corpus"),"--reference",shlex.join(ref),"--candidate",shlex.join(cand)]
-              launch(cmd,dest/"corpus.stdout",dest/"corpus.stderr",root,600)
-              row={"suite":group,"program":name,"arguments":args,"flags":flags,"units":[]}
+              corpus_exit=launch(cmd,dest/"corpus.stdout",dest/"corpus.stderr",root,600)
+              row={"suite":group,"program":name,"arguments":args,"flags":flags,"inputs":{name:sha(src/name) for name in inputs},"corpus_exit":corpus_exit,"units":[]}
               results.append(row)
               objects={side:[] for side in ("reference","candidate")}
               for i, source in enumerate(sources):
@@ -116,10 +115,9 @@ jobs:
                   cwd=dest/(side+".work")
                   cwd.mkdir()
                   before={}
-                  if group=="BitBench":
-                      for arg in args:
-                          shutil.copy2(src/arg,cwd/arg)
-                          before[arg]=sha(cwd/arg)
+                  for arg in inputs:
+                      shutil.copy2(src/arg,cwd/arg)
+                      before[arg]=sha(cwd/arg)
                   row[side+"_exit"]=launch([str(exe),*args],dest/(side+".stdout"),dest/(side+".stderr"),cwd,30)
                   row[side+"_stdout_sha256"]=sha(dest/(side+".stdout"))
                   row[side+"_stderr_sha256"]=sha(dest/(side+".stderr"))
