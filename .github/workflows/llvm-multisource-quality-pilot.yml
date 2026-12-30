@@ -1,5 +1,11 @@
-name: LLVM MultiSource code-quality pilot
+name: LLVM MultiSource code-quality corpus
 on:
+  workflow_dispatch:
+    inputs:
+      compiler_sha:
+        description: Exact compiler commit SHA supporting --static-only
+        required: true
+        type: string
   push:
     branches: ['validate/llvm-multisource-dec29']
     paths: ['.github/workflows/llvm-multisource-quality-pilot.yml']
@@ -10,10 +16,15 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
+      - name: Validate requested compiler revision
+        env:
+          REQUESTED_COMPILER_SHA: ${{ inputs.compiler_sha || 'c76b1c83d3c84bfb0a1fcddc8b9f96d59106362f' }}
+        run: |
+          [[ "$REQUESTED_COMPILER_SHA" =~ ^[0-9a-f]{40}$ ]]
       - uses: actions/checkout@v4
         with:
           repository: bingordo/compiler
-          ref: 17316deac82b64972cc9a96cc12e0292565143ee
+          ref: ${{ inputs.compiler_sha || 'c76b1c83d3c84bfb0a1fcddc8b9f96d59106362f' }}
           path: compiler
           ssh-key: ${{ secrets.CI_KEY }}
           persist-credentials: false
@@ -26,6 +37,8 @@ jobs:
       - name: Build public compiler
         run: cargo build --manifest-path compiler/Cargo.toml -p compiler --bin ticc
       - name: Fetch pinned LLVM sources
+        env:
+          REQUESTED_COMPILER_SHA: ${{ inputs.compiler_sha || 'c76b1c83d3c84bfb0a1fcddc8b9f96d59106362f' }}
         run: |
           set -euo pipefail
           mkdir -p artifacts
@@ -33,9 +46,9 @@ jobs:
           git -C llvm-test-suite remote add origin https://github.com/llvm/llvm-test-suite.git
           git -C llvm-test-suite -c protocol.version=2 fetch --depth=1 --filter=blob:none origin 3459fcc92182642b087a0c224654e4094fe8cc31
           git -C llvm-test-suite sparse-checkout init --cone
-          git -C llvm-test-suite sparse-checkout set MultiSource/Benchmarks/MiBench/automotive-bitcount MultiSource/Benchmarks/MiBench/network-dijkstra MultiSource/Benchmarks/MiBench/office-stringsearch MultiSource/Benchmarks/MiBench/automotive-basicmath MultiSource/Benchmarks/Ptrdist/ft MultiSource/Benchmarks/Ptrdist/ks MultiSource/Benchmarks/VersaBench/bmm MultiSource/Benchmarks/VersaBench/8b10b
+          git -C llvm-test-suite sparse-checkout set MultiSource/Benchmarks/BitBench MultiSource/Benchmarks/Olden MultiSource/Benchmarks/MiBench/automotive-bitcount MultiSource/Benchmarks/MiBench/network-dijkstra MultiSource/Benchmarks/MiBench/office-stringsearch MultiSource/Benchmarks/MiBench/automotive-basicmath MultiSource/Benchmarks/Ptrdist/ft MultiSource/Benchmarks/Ptrdist/ks MultiSource/Benchmarks/VersaBench/bmm MultiSource/Benchmarks/VersaBench/8b10b
           git -C llvm-test-suite checkout --detach FETCH_HEAD
-          test "$(git -C compiler rev-parse HEAD)" = 17316deac82b64972cc9a96cc12e0292565143ee
+          test "$(git -C compiler rev-parse HEAD)" = "$REQUESTED_COMPILER_SHA"
           test "$(git -C llvm-test-suite rev-parse HEAD)" = 3459fcc92182642b087a0c224654e4094fe8cc31
           { git -C compiler rev-parse HEAD; git -C llvm-test-suite rev-parse HEAD; gcc --version; } > artifacts/provenance.txt
       - name: Compare and execute upstream MultiSource programs
@@ -51,6 +64,16 @@ jobs:
           corpus=root/"compiler/tools/code-quality/corpus.py"
           # Upstream CMake RUN_OPTIONS; select small variants where defined.
           groups=[
+              ("BitBench","drop3",["input-file"],[],["input-file"]),
+              ("BitBench","five11",["input-file"],[],["input-file"]),
+              ("BitBench","uuencode",["input.txt"],[],["input.txt"]),
+              ("BitBench","uudecode",["input-file"],[],["input-file"]),
+              ("Olden","bisort",["700000"],["-DTORONTO"],[]),
+              ("Olden","em3d",["256","250","35"],["-DTORONTO"],[]),
+              ("Olden","health",["8","15","1"],["-DTORONTO"],[]),
+              ("Olden","mst",["1000"],["-DTORONTO"],[]),
+              ("Olden","perimeter",["9"],["-DTORONTO"],[]),
+              ("Olden","treeadd",["20"],["-DTORONTO"],[]),
               ("MiBench","automotive-bitcount",["1125000"],[],[]),
               ("MiBench","network-dijkstra",["input.dat"],[],["input.dat"]),
               ("MiBench","office-stringsearch",[],[],[]),
@@ -80,12 +103,21 @@ jobs:
               assert sources,src
               manifest=dest/"manifest.json"
               manifest.write_text(json.dumps([str(p) for p in sources],indent=2))
-              ref=["timeout","90","gcc","-O2","-g","-fcf-protection=none","-std=gnu17",*flags,"-c","{src}","-o","{out}"]
+              ref=["timeout","90","gcc","-O2","-g0","-fcf-protection=none","-std=gnu17",*flags,"-c","{src}","-o","{out}"]
               cand=["timeout","90",str(ticc),"-O2","-g0",*flags,"-c","{src}","-o","{out}"]
-              cmd=[sys.executable,str(corpus),str(manifest),"--output",str(dest/"corpus"),"--reference",shlex.join(ref),"--candidate",shlex.join(cand)]
+              cmd=[sys.executable,str(corpus),str(manifest),"--output",str(dest/"corpus"),"--static-only","--reference",shlex.join(ref),"--candidate",shlex.join(cand)]
               corpus_exit=launch(cmd,dest/"corpus.stdout",dest/"corpus.stderr",root,600)
               row={"suite":group,"program":name,"arguments":args,"flags":flags,"inputs":{name:sha(src/name) for name in inputs},"corpus_exit":corpus_exit,"units":[]}
               results.append(row)
+              summary_path=dest/"corpus/corpus.json"
+              if not summary_path.is_file():
+                  row["status"]="COMPARISON_ERROR"
+                  continue
+              summary=json.loads(summary_path.read_text())
+              if summary["mode"]!="static" or corpus_exit!=int(bool(summary["failures"])):
+                  row["status"]="COMPARISON_ERROR"
+                  continue
+              row["compared_units"]=summary["successful"]
               objects={side:[] for side in ("reference","candidate")}
               for i, source in enumerate(sources):
                   unit=dest/"corpus"/str(i)
@@ -99,12 +131,17 @@ jobs:
                       unitrow[side+"_object"]=obj.is_file()
                   report=unit/"report.json"
                   if report.is_file():
-                      unitrow["totals"]=json.loads(report.read_text())["totals"]
+                      unit_report=json.loads(report.read_text())
+                      assert unit_report["mode"]=="static"
+                      unitrow["totals"]=unit_report["totals"]
               if len(objects["reference"])!=len(sources):
                   row["status"]="REFERENCE_BUILD_FAILURE"
                   continue
               if len(objects["candidate"])!=len(sources):
                   row["status"]="CANDIDATE_BUILD_FAILURE"
+                  continue
+              if row["compared_units"]!=len(sources):
+                  row["status"]="COMPARISON_ERROR"
                   continue
               for side in objects:
                   exe=dest/(side+".exe")
@@ -141,8 +178,10 @@ jobs:
               print("## LLVM MultiSource comparison",file=s)
               for r in results:
                   print(f"- {r['suite']}/{r['program']}: {r['status']} ({len(r['units'])} TUs)",file=s)
-          if not any(r["status"]!="REFERENCE_BUILD_FAILURE" for r in results):
-              raise SystemExit("All reference builds failed")
+          if any(r["status"]=="COMPARISON_ERROR" for r in results):
+              raise SystemExit("Comparison infrastructure failed")
+          if not any(r.get("compared_units") for r in results):
+              raise SystemExit("No comparable units")
           PY
       - uses: actions/upload-artifact@v4
         if: always()
