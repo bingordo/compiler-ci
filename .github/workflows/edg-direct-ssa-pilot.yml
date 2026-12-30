@@ -1118,30 +1118,56 @@ jobs:
               test "$(cat "native_dynamic_order_$mode.out")" = '123'
             done
             grep -E 'EDG_GLOBAL_PROVENANCE|EDG_CXX5_INIT_CENSUS|EDG_CXX5_REAL_GLOBAL|EDG_CXX5_INIT_LOWERED|EDG_STARTUP_BODY|EDG_CXX5_SOURCE_CLOSURE' edg_dynamic_positive.log
-            # Class-global constructors with explicit arguments are not yet
-            # admitted by class_globals; both --no_exceptions fixtures must
-            # reject cleanly without emitting partial ELF.
-            for source in edg_native_cxx5_global_noexcept.cpp edg_native_cxx5_class_order.cpp; do
-              rm -f native_class_reject.o native_class_reject.log
-              if "$binary" native_class_reject.o --c++17 --no_exceptions "$source" >native_class_reject.log 2>&1; then
-                echo "Explicit-argument class-global ctor unexpectedly compiled: $source"
-                exit 1
-              fi
-              test ! -e native_class_reject.o
-              grep -F 'C++ global ctor must have zero explicit arguments' native_class_reject.log
-            done
-            # The same explicit-argument class-global fixtures must reject
-            # cleanly when C++ exceptions remain enabled.
-            for source in edg_native_cxx5_header_effectful.cpp edg_native_cxx5_global_trace.cpp edg_native_cxx5_global_noexcept.cpp; do
-              rm -f edg_dynamic_probe.o
-              if "$binary" edg_dynamic_probe.o --c++17 --dump-edg-global-provenance "$source" >edg_dynamic_probe.log 2>&1; then
-                echo "Unsupported class-global initialization unexpectedly compiled: $source"
-                exit 1
-              fi
-              test ! -e edg_dynamic_probe.o
-              grep -F 'C++ global ctor must have zero explicit arguments' edg_dynamic_probe.log
-              grep -E 'EDG_GLOBAL_PROVENANCE|EDG_CXX5_INIT_CENSUS|EDG_CXX5_REAL_GLOBAL|EDG_CXX5_INIT_LOWERED|EDG_STARTUP_BODY|STARTUP_REF|EDG_CXX5_SOURCE_CLOSURE|EDG -> compiler-ir rejected' edg_dynamic_probe.log | tail -n 100
-            done
+            # Explicit-argument class-global constructors now lower with
+            # checked EDG formals/startup operand proofs. Verify constructor
+            # order 1,2, main 3, reverse destruction 4,5.
+            if ! "$binary" native_class_order.o --c++17 --no_exceptions edg_native_cxx5_class_order.cpp >native_class_order.log 2>&1; then
+              cat native_class_order.log
+              exit 1
+            fi
+            test "$(od -An -tx1 -N4 native_class_order.o | tr -d '[:space:]')" = 7f454c46
+            readelf -SW native_class_order.o | grep -F .init_array
+            readelf -rW native_class_order.o | grep -F .rela.init_array
+            test "$(nm -g --defined-only native_class_order.o | grep -Ec '[[:space:]]edg_order_(first|second)$')" = 2
+            g++ -std=c++17 -O2 -Wall -Wextra -Werror edg_native_cxx5_class_order.cpp edg_native_cxx5_class_order_driver.cpp -o gxx_class_order
+            g++ -std=c++17 -O2 -Wall -Wextra -Werror native_class_order.o edg_native_cxx5_class_order_driver.cpp -o native_class_order
+            test "$(./gxx_class_order)" = '12345'
+            test "$(./native_class_order)" = '12345'
+            # Nonthrowing explicit-argument global class ctor/dtor parity.
+            if ! "$binary" native_class_noexcept.o --c++17 --no_exceptions edg_native_cxx5_global_noexcept.cpp >native_class_noexcept.log 2>&1; then
+              cat native_class_noexcept.log
+              exit 1
+            fi
+            test "$(od -An -tx1 -N4 native_class_noexcept.o | tr -d '[:space:]')" = 7f454c46
+            readelf -SW native_class_noexcept.o | grep -F .init_array
+            readelf -rW native_class_noexcept.o | grep -F .rela.init_array
+            test "$(nm -g --defined-only native_class_noexcept.o | grep -Ec '[[:space:]]edg_noexcept_global$')" = 1
+            g++ -std=c++17 -O2 -Wall -Wextra -Werror edg_native_cxx5_global_noexcept.cpp edg_native_cxx5_global_noexcept_driver.cpp -o gxx_class_noexcept
+            g++ -std=c++17 -O2 -Wall -Wextra -Werror native_class_noexcept.o edg_native_cxx5_global_noexcept_driver.cpp -o native_class_noexcept
+            test "$(./gxx_class_noexcept)" = '123'
+            test "$(./native_class_noexcept)" = '123'
+            # Default exceptions mode can lower a nonthrowing effectful class
+            # global; its startup must still run and exit normally.
+            rm -f native_header_effectful.o native_header_effectful
+            if ! "$binary" native_header_effectful.o --c++17 edg_native_cxx5_header_effectful.cpp >native_header_effectful.log 2>&1; then
+              cat native_header_effectful.log
+              exit 1
+            fi
+            test "$(od -An -tx1 -N4 native_header_effectful.o | tr -d '[:space:]')" = 7f454c46
+            readelf -SW native_header_effectful.o | grep -F .init_array
+            readelf -rW native_header_effectful.o | grep -F .rela.init_array
+            g++ -std=c++17 -O2 -Wall -Wextra -Werror native_header_effectful.o -o native_header_effectful
+            ./native_header_effectful
+            # A default-exceptions class global whose special members cross
+            # an unproved exception boundary must still fail closed with no
+            # partial object.
+            rm -f edg_dynamic_probe.o
+            if "$binary" edg_dynamic_probe.o --c++17 edg_native_cxx5_global_trace.cpp >edg_dynamic_probe.log 2>&1; then
+              echo "Unsupported exception-boundary class-global initialization unexpectedly compiled: edg_native_cxx5_global_trace.cpp"
+              exit 1
+            fi
+            test ! -e edg_dynamic_probe.o
+            grep -F 'external C call _ZSt9terminatev has no authoritative EDG prototype' edg_dynamic_probe.log
             g++ -std=c++17 -O2 -Wall -Wextra -Werror edg_native_cxx5_global_trace.cpp edg_native_cxx5_global_trace_driver.cpp -o gxx_global_trace
             test "$(./gxx_global_trace)" = '123'
           )
