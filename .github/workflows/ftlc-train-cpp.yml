@@ -1,0 +1,127 @@
+name: FTLC C++ training corpus probe
+on:
+  push:
+    branches: ['validate/ftlc-train-cpp-dec31']
+    paths: ['.github/workflows/ftlc-train-cpp.yml']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    env:
+      EDG_SOURCE_SHA: 69669e54f4566928e2fd4ff8fcc078e7dd12703a
+      EDG_VERIFY_IL: '1'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: 61f6777e6286b197fe2d599a68c7e46bca4d47c2
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.CI_KEY }}
+      - uses: actions/checkout@v4
+        with:
+          repository: bingundu/edgcpp
+          ref: 69669e54f4566928e2fd4ff8fcc078e7dd12703a
+          path: edgcpp
+          persist-credentials: false
+      - name: Prepare retained-EH EDG using the compiler daily build configuration
+        working-directory: edgcpp
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EDG_SOURCE_SHA"
+          export EDG_BASE="$PWD/bases/docker/dev-env/gcc"
+          cmake --preset linux-gcc-release -B build/gcc-eh-retained \
+            -DEDG_BUILD_LIB=OFF -DEDG_BUILD_CALLABLE_LIBRARY=ON \
+            -DDO_FULL_PORTABLE_EH_LOWERING=OFF -DBACK_END_IS_C_GEN_BE=OFF \
+            -DCMAKE_C_FLAGS='-DDO_FULL_PORTABLE_EH_LOWERING=0 -DBACK_END_IS_C_GEN_BE=0' \
+            -DCMAKE_CXX_FLAGS='-DDO_FULL_PORTABLE_EH_LOWERING=0 -DBACK_END_IS_C_GEN_BE=0' \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+          cmake --build build/gcc-eh-retained --target edgcpfe error-info --parallel 2
+          test -s build/gcc-eh-retained/lib/libedgcpfe.a
+          echo "EDGCPP_SOURCE_DIR=$PWD" >> "$GITHUB_ENV"
+          echo "EDGCPP_COMPILE_COMMANDS=$PWD/build/gcc-eh-retained/compile_commands.json" >> "$GITHUB_ENV"
+          echo "EDGCPP_LIB_DIR=$PWD/build/gcc-eh-retained/lib" >> "$GITHUB_ENV"
+          echo "EDGCPP_EDG_REVISION=$EDG_SOURCE_SHA-retained-eh" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: compiler/tools/edg-driver -> target
+      - name: Build and install production EDG driver
+        run: |
+          set -euo pipefail
+          cargo build --manifest-path compiler/tools/edg-driver/Cargo.toml --bin compiler-edg-driver
+          sh compiler/tools/install-edg-driver.sh "$PWD/compiler/tools/edg-driver/target/debug/compiler-edg-driver" "$PWD/install"
+          test -x install/bin/tic++
+          install/bin/tic++ --version
+      - name: Fetch pinned sources
+        run: |
+          set -euo pipefail
+          mkdir artifacts
+          git init ftlc
+          git -C ftlc remote add origin https://github.com/rysana-os/ftlc.git
+          git -C ftlc fetch --depth=1 origin 1f1750fd631ca694f7b655a78a16da50b08518c6
+          git -C ftlc checkout --detach FETCH_HEAD
+          test "$(git -C ftlc rev-parse HEAD)" = 1f1750fd631ca694f7b655a78a16da50b08518c6
+          test "$(git -C compiler rev-parse HEAD)" = 61f6777e6286b197fe2d599a68c7e46bca4d47c2
+          { git -C compiler rev-parse HEAD; git -C ftlc rev-parse HEAD; git -C edgcpp rev-parse HEAD; g++ --version; install/bin/tic++ --version; } > artifacts/provenance.txt
+      - name: Classify all 33 C++ sources and compare objects
+        run: |
+          set -euo pipefail
+          source edgcpp/build/gcc-eh-retained/environment.sh
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, shlex, subprocess, sys
+          root=pathlib.Path.cwd()
+          out=root/"artifacts"
+          sources=root/"ftlc/src/tools/train"
+          assert {p.stem for p in sources.glob("*.cpp")} == set("algorithms algorithms_catch aligned all_headers app args cfiles charconv chrono_fmt classes containers cstdio exceptions files fmt_all fmt_float format fs hello modern options options_threads print_threads regex_exc registry registry_noexc registry_threads simd sorts strings tool usage wide".split())
+          modern={"app","chrono_fmt","fmt_all","fmt_float","format","print_threads","containers"}
+          rows=[]
+          for src in sorted(sources.glob("*.cpp")):
+              name=src.stem
+              dest=out/name
+              dest.mkdir()
+              dialect="c++23" if name in {"format","print_threads"} else "c++20" if name in modern else "c++17"
+              flags=["-mavx2","-mpopcnt"] if name=="simd" else []
+              ref=["timeout","90","g++","-O2","-g0","-std="+dialect,"-fcf-protection=none",*flags,"-c","{src}","-o","{out}"]
+              cand=["timeout","90",str(root/"install/bin/tic++"),"-O2","-std="+dialect,*flags,"-c","{src}","-o","{out}"]
+              row={"name":name,"dialect":dialect,"source_sha256":hashlib.sha256(src.read_bytes()).hexdigest(),"reference":ref,"candidate":cand}
+              rows.append(row)
+              with (dest/"compare.log").open("w") as log:
+                  rc=subprocess.run([sys.executable,str(root/"compiler/tools/code-quality/compare.py"),str(src),"--static-only","--output",str(dest),"--reference",shlex.join(ref),"--candidate",shlex.join(cand)],stdout=log,stderr=subprocess.STDOUT).returncode
+              if not (dest/"reference.o").is_file():
+                  with (dest/"candidate-only.log").open("w") as log:
+                      row["candidate_after_reference_failure"]=subprocess.run([x.replace("{src}",str(src)).replace("{out}",str(dest/"candidate.o")) for x in cand],stdout=log,stderr=subprocess.STDOUT).returncode
+              r=(dest/"reference.o").is_file()
+              c=(dest/"candidate.o").is_file()
+              if not r:
+                  row["status"]="REFERENCE_FAILURE_CANDIDATE_OK" if c else "BOTH_BUILD_FAILURE"
+              elif not c:
+                  row["status"]="CANDIDATE_BUILD_FAILURE" if (dest/"reference.asm").exists() else "COMPARISON_ERROR"
+              elif rc or not (dest/"report.json").is_file():
+                  row["status"]="COMPARISON_ERROR"
+              else:
+                  report=json.loads((dest/"report.json").read_text())
+                  assert report["mode"]=="static"
+                  row["status"]="COMPARED"
+                  row["totals"]=report["totals"]
+              for side in ("reference","candidate"):
+                  if (dest/(side+".o")).is_file():
+                      with (dest/(side+".reloc.asm")).open("w") as f:
+                          subprocess.run(["objdump","-drw",str(dest/(side+".o"))],stdout=f,check=True)
+              (out/"results.json").write_text(json.dumps(rows,indent=2))
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+              for row in rows: print(row["name"],row["dialect"],row["status"],row.get("totals"),file=f)
+          if any(row["status"]=="COMPARISON_ERROR" for row in rows):
+              raise SystemExit("comparison infrastructure failure")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ftlc-train-cpp
+          path: artifacts/
