@@ -1,0 +1,58 @@
+name: FTLC C training corpus
+on:
+  workflow_dispatch:
+    inputs:
+      compiler_sha:
+        description: Exact compiler commit SHA supporting --static-only
+        required: true
+        type: string
+  push:
+    branches: ['validate/ftlc-train-c-dec31']
+    paths: ['.github/workflows/ftlc-train-c.yml', 'scripts/ftlc-train-c.py']
+permissions:
+  contents: read
+jobs:
+  comparison:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      REQUESTED_COMPILER_SHA: ${{ inputs.compiler_sha || '61f6777e6286b197fe2d599a68c7e46bca4d47c2' }}
+    steps:
+      - name: Validate compiler pin
+        run: '[[ "$REQUESTED_COMPILER_SHA" =~ ^[0-9a-f]{40}$ ]]'
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: ${{ env.REQUESTED_COMPILER_SHA }}
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.CI_KEY }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: compiler -> target
+      - name: Build production driver
+        run: cargo build --manifest-path compiler/Cargo.toml -p compiler --bin ticc
+      - name: Fetch pinned FTLC sources
+        run: |
+          set -euo pipefail
+          mkdir artifacts
+          git init ftlc
+          git -C ftlc remote add origin https://github.com/rysana-os/ftlc.git
+          git -C ftlc fetch --depth=1 origin 1f1750fd631ca694f7b655a78a16da50b08518c6
+          git -C ftlc checkout --detach FETCH_HEAD
+          test "$(git -C ftlc rev-parse HEAD)" = 1f1750fd631ca694f7b655a78a16da50b08518c6
+          test "$(git -C compiler rev-parse HEAD)" = "$REQUESTED_COMPILER_SHA"
+          { git -C compiler rev-parse HEAD; git -C ftlc rev-parse HEAD; gcc --version; } > artifacts/provenance.txt
+      - name: Compare C training objects and reviewed deterministic executions
+        run: python3 scripts/ftlc-train-c.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ftlc-train-c
+          path: artifacts/
