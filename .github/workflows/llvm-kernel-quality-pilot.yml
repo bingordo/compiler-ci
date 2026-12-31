@@ -3,9 +3,9 @@ on:
   workflow_dispatch:
     inputs:
       compiler_sha:
-        description: Exact 40-character compiler commit SHA
+        description: Exact 40-character compiler commit SHA supporting --static-only
         required: true
-        default: 'e1b5f48d21163c605e4e1d8ec28217b044533b8a'
+        default: '58de82732db0aec1e7ad712e1fa0a80ec54e1ec9'
         type: string
   push:
     branches: ['validate/llvm-kernel-quality-dec28']
@@ -20,7 +20,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: bingordo/compiler
-          ref: ${{ inputs.compiler_sha || 'e1b5f48d21163c605e4e1d8ec28217b044533b8a' }}
+          ref: ${{ inputs.compiler_sha || '58de82732db0aec1e7ad712e1fa0a80ec54e1ec9' }}
           path: compiler
           ssh-key: ${{ secrets.CI_KEY }}
           persist-credentials: false
@@ -34,7 +34,7 @@ jobs:
         run: cargo build --manifest-path compiler/Cargo.toml -p compiler --bin ticc
       - name: Fetch pinned upstream LLVM sources
         env:
-          REQUESTED_COMPILER_SHA: ${{ inputs.compiler_sha || 'e1b5f48d21163c605e4e1d8ec28217b044533b8a' }}
+          REQUESTED_COMPILER_SHA: ${{ inputs.compiler_sha || '58de82732db0aec1e7ad712e1fa0a80ec54e1ec9' }}
         run: |
           set -euo pipefail
           mkdir -p artifacts
@@ -68,9 +68,9 @@ jobs:
               assert Path(name).is_file(), name
           Path("artifacts/manifest.json").write_text(json.dumps(sources, indent=2))
           PY
-          python3 compiler/tools/code-quality/corpus.py artifacts/manifest.json --output artifacts/corpus \
+          python3 compiler/tools/code-quality/corpus.py artifacts/manifest.json --static-only --output artifacts/corpus \
             --candidate "timeout 90 $PWD/compiler/target/debug/ticc -O2 -g0 -c {src} -o {out}" \
-            --reference "timeout 90 gcc -O2 -g -fcf-protection=none -std=gnu17 -c {src} -o {out}" || true
+            --reference "timeout 90 gcc -O2 -g0 -fcf-protection=none -std=gnu17 -c {src} -o {out}" || true
           python3 - <<'PY'
           import hashlib, json, os, subprocess
           from pathlib import Path
@@ -89,12 +89,15 @@ jobs:
               row = {"source": source, "source_sha256": hashlib.sha256(Path(source).read_bytes()).hexdigest()}
               if report_path.is_file():
                   report = json.loads(report_path.read_text())
-                  row.update(status="COMPILED", totals=report["totals"], unattributed=report["unattributed"])
+                  assert report["mode"] == "static"
+                  row.update(status="COMPILED", totals=report["totals"])
                   for fn in report["functions"]:
                       if fn["reference"][0] and fn["candidate"][0]:
                           functions.append({"source":source, **fn})
               else:
-                  row["status"] = ("REFERENCE_FAILURE" if not (path/"reference.o").exists() else "CANDIDATE_BUILD_OR_COMPARISON_FAILURE")
+                  row["status"] = ("REFERENCE_FAILURE" if not (path/"reference.o").exists() else
+                                   "CANDIDATE_BUILD_FAILURE" if not (path/"candidate.o").exists() else
+                                   "COMPARISON_ERROR")
               rows.append(row)
           functions.sort(key=lambda row: -row["delta"][1])
           (root/"pilot.json").write_text(json.dumps({"units":rows, "matched_functions_by_byte_delta":functions},indent=2))
@@ -106,8 +109,12 @@ jobs:
               for row in rows:
                   totals = row.get("totals")
                   print(f"| {Path(row['source']).parent.name}/{Path(row['source']).name} | {row['status']} | {totals[0][1] if totals else '-'} | {totals[1][1] if totals else '-'} |", file=f)
-          if not any(row["status"] == "COMPILED" for row in rows):
-              raise SystemExit("No comparable objects produced; inspect logs")
+          summary = json.loads((root/"corpus/corpus.json").read_text())
+          assert summary["mode"] == "static"
+          assert summary["successful"] == sum(row["status"] == "COMPILED" for row in rows)
+          assert len(summary["failures"]) + summary["successful"] == len(rows)
+          if any(row["status"] == "COMPARISON_ERROR" for row in rows) or not summary["successful"]:
+              raise SystemExit("Comparison infrastructure failure or no comparable objects; inspect logs")
           PY
       - name: Execute initial integer cases against independent GCC objects
         if: always()
