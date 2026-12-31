@@ -1,0 +1,195 @@
+name: LLVM SingleSource code-quality corpus
+on:
+  workflow_dispatch:
+    inputs:
+      compiler_sha:
+        description: Exact 40-character compiler commit SHA supporting --static-only
+        required: true
+        default: '58de82732db0aec1e7ad712e1fa0a80ec54e1ec9'
+        type: string
+  push:
+    branches: ['validate/llvm-kernel-quality-dec28']
+    paths: ['.github/workflows/llvm-kernel-quality-pilot.yml']
+permissions:
+  contents: read
+jobs:
+  comparison:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: ${{ inputs.compiler_sha || '58de82732db0aec1e7ad712e1fa0a80ec54e1ec9' }}
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.CI_KEY }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: compiler -> target
+      - name: Build public production driver
+        run: cargo build --manifest-path compiler/Cargo.toml -p compiler --bin ticc
+      - name: Fetch pinned upstream LLVM sources
+        env:
+          REQUESTED_COMPILER_SHA: ${{ inputs.compiler_sha || '58de82732db0aec1e7ad712e1fa0a80ec54e1ec9' }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          git init llvm-test-suite
+          git -C llvm-test-suite remote add origin https://github.com/llvm/llvm-test-suite.git
+          git -C llvm-test-suite -c protocol.version=2 fetch --depth=1 --filter=blob:none origin 3459fcc92182642b087a0c224654e4094fe8cc31
+          git -C llvm-test-suite sparse-checkout init --cone
+          git -C llvm-test-suite sparse-checkout set SingleSource/Benchmarks/Stanford SingleSource/Benchmarks/Shootout SingleSource/Benchmarks/Misc SingleSource/Benchmarks/McGill SingleSource/Benchmarks/BenchmarkGame SingleSource/Benchmarks/CoyoteBench SingleSource/Benchmarks/Dhrystone
+          git -C llvm-test-suite checkout --detach FETCH_HEAD
+          test "$(git -C llvm-test-suite rev-parse HEAD)" = 3459fcc92182642b087a0c224654e4094fe8cc31
+          [[ "$REQUESTED_COMPILER_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git -C compiler rev-parse HEAD)" = "$REQUESTED_COMPILER_SHA"
+          { git -C compiler rev-parse HEAD; git -C llvm-test-suite rev-parse HEAD; gcc --version; compiler/target/debug/ticc --help; } > artifacts/provenance.txt 2>&1
+      - name: Compare unmodified C kernels
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          root = Path.cwd() / "llvm-test-suite/SingleSource/Benchmarks"
+          groups = {
+              "Stanford": "Bubblesort FloatMM Oscar Perm Puzzle Queens Quicksort RealMM Towers Treesort IntMM",
+              "Shootout": "ackermann ary3 fib2 hash heapsort lists matrix nestedloop random sieve strcat hello methcall objinst",
+              "Misc": "evalloop fp-convert lowercase matmul_f64_4x4 revertBits mandel-2 ReedSolomon fbench ffbench flops-1 flops-2 flops-3 flops-4 flops-5 flops-6 flops-7 flops-8 flops himenobmtxpa mandel oourafft perlin pi richards_benchmark salsa20 whetstone dt",
+          }
+          sources = [str(root / group / (name + ".c")) for group, names in groups.items() for name in names.split()]
+          for group in ("McGill", "BenchmarkGame", "BenchmarkGame/Large", "CoyoteBench", "Dhrystone"):
+              sources.extend(str(path) for path in sorted((root/group).glob("*.c")))
+          assert len(set(sources)) == len(sources)
+          for name in sources:
+              assert Path(name).is_file(), name
+          Path("artifacts/manifest.json").write_text(json.dumps(sources, indent=2))
+          PY
+          python3 compiler/tools/code-quality/corpus.py artifacts/manifest.json --static-only --output artifacts/corpus \
+            --candidate "timeout 90 $PWD/compiler/target/debug/ticc -O2 -g0 -c {src} -o {out}" \
+            --reference "timeout 90 gcc -O2 -g0 -fcf-protection=none -std=gnu17 -c {src} -o {out}" || true
+          python3 - <<'PY'
+          import hashlib, json, os, subprocess
+          from pathlib import Path
+          root = Path("artifacts")
+          sources = json.loads((root / "manifest.json").read_text())
+          rows = []
+          functions = []
+          for index, source in enumerate(sources):
+              path = root / "corpus" / str(index)
+              report_path = path / "report.json"
+              for side in ("reference", "candidate"):
+                  obj = path / (side + ".o")
+                  if obj.is_file():
+                      with (path / (side + ".reloc.asm")).open("w") as f:
+                          subprocess.run(["objdump", "-drw", str(obj)], stdout=f, check=True)
+              row = {"source": source, "source_sha256": hashlib.sha256(Path(source).read_bytes()).hexdigest()}
+              if report_path.is_file():
+                  report = json.loads(report_path.read_text())
+                  assert report["mode"] == "static"
+                  row.update(status="COMPILED", totals=report["totals"])
+                  for fn in report["functions"]:
+                      if fn["reference"][0] and fn["candidate"][0]:
+                          functions.append({"source":source, **fn})
+              else:
+                  row["status"] = ("REFERENCE_FAILURE" if not (path/"reference.o").exists() else
+                                   "CANDIDATE_BUILD_FAILURE" if not (path/"candidate.o").exists() else
+                                   "COMPARISON_ERROR")
+              rows.append(row)
+          functions.sort(key=lambda row: -row["delta"][1])
+          (root/"pilot.json").write_text(json.dumps({"units":rows, "matched_functions_by_byte_delta":functions},indent=2))
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+              print("## LLVM SingleSource static comparison (not runtime)", file=f)
+              print(f"Comparable objects: {sum(row['status']=='COMPILED' for row in rows)}/{len(rows)}. See per-source logs for failures.", file=f)
+              print("| Source | Status | GCC bytes | Native bytes |", file=f)
+              print("|---|---|---:|---:|", file=f)
+              for row in rows:
+                  totals = row.get("totals")
+                  print(f"| {Path(row['source']).parent.name}/{Path(row['source']).name} | {row['status']} | {totals[0][1] if totals else '-'} | {totals[1][1] if totals else '-'} |", file=f)
+          summary = json.loads((root/"corpus/corpus.json").read_text())
+          assert summary["mode"] == "static"
+          assert summary["successful"] == sum(row["status"] == "COMPILED" for row in rows)
+          assert len(summary["failures"]) + summary["successful"] == len(rows)
+          if any(row["status"] == "COMPARISON_ERROR" for row in rows) or not summary["successful"]:
+              raise SystemExit("Comparison infrastructure failure or no comparable objects; inspect logs")
+          PY
+      - name: Execute initial integer cases against independent GCC objects
+        if: always()
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, subprocess
+          from pathlib import Path
+          root = Path("artifacts")
+          manifest = json.loads((root/"manifest.json").read_text())
+          args_by_name = {
+              "Bubblesort": [], "Perm": [], "Puzzle": [], "Queens": [],
+              "Quicksort": [], "Towers": [], "Treesort": [], "IntMM": [],
+              "ackermann": ["4"], "ary3": ["1000"], "fib2": ["20"],
+              "lists": ["2"], "matrix": ["2"], "nestedloop": ["5"],
+              "sieve": ["1"], "strcat": ["1000"], "hello": [], "revertBits": [],
+              "richards_benchmark": [], "salsa20": [], "queens": ["8"],
+          }
+          results = []
+          def launch(argv, output, error, timeout):
+              with output.open("wb") as out, error.open("wb") as err:
+                  try:
+                      p = subprocess.run(argv,stdin=subprocess.DEVNULL,stdout=out,stderr=err,timeout=timeout)
+                      return p.returncode
+                  except subprocess.TimeoutExpired:
+                      return "TIMEOUT"
+          for i, source in enumerate(manifest):
+              name = Path(source).stem
+              if name not in args_by_name:
+                  continue
+              unit = root/"corpus"/str(i)
+              row = {"source":source,"arguments":args_by_name[name]}
+              results.append(row)
+              if not all((unit/(side+".o")).exists() for side in ("reference","candidate")):
+                  row["status"]="BUILD_FAILURE"
+                  continue
+              for side in ("reference","candidate"):
+                  binary=unit/(side+".exe")
+                  obj=unit/(side+".o")
+                  if name in ("richards_benchmark","salsa20"):
+                      obj=unit/(side+".small.o")
+                      driver=["gcc","-O2","-std=gnu17","-fcf-protection=none"] if side=="reference" else [str(Path("compiler/target/debug/ticc").resolve()),"-O2","-g0"]
+                      cmd=[*driver,"-DSMALL_PROBLEM_SIZE","-c",source,"-o",str(obj)]
+                      row[side+"_small_command"]=cmd
+                      rc=launch(cmd,unit/(side+".small.out"),unit/(side+".small.err"),90)
+                      row[side+"_small_build"]=rc
+                      if rc!=0:
+                          continue
+                  link=launch(["gcc","-no-pie",str(obj),"-lm","-o",str(binary)],unit/(side+".link.out"),unit/(side+".link.err"),20)
+                  row[side+"_link"]=link
+                  if link == 0:
+                      row[side+"_run"]=launch([str(binary.resolve()),*args_by_name[name]],unit/(side+".stdout"),unit/(side+".stderr"),20)
+                      row[side+"_sha256"]=hashlib.sha256((unit/(side+".stdout")).read_bytes()).hexdigest()
+              if row.get("reference_link") != 0:
+                  row["status"]="REFERENCE_LINK_FAILURE"
+              elif row.get("candidate_link") != 0:
+                  row["status"]="CANDIDATE_LINK_FAILURE"
+              elif row.get("reference_run") != 0:
+                  row["status"]="REFERENCE_RUNTIME_FAILURE"
+              elif row.get("candidate_run") != 0:
+                  row["status"]="CANDIDATE_RUNTIME_FAILURE"
+              elif (unit/"reference.stdout").read_bytes() != (unit/"candidate.stdout").read_bytes() or (unit/"reference.stderr").read_bytes() != (unit/"candidate.stderr").read_bytes():
+                  row["status"]="OUTPUT_MISMATCH"
+              elif not (unit/"reference.stdout").stat().st_size:
+                  row["status"]="EXIT_PARITY_ONLY"
+              else:
+                  row["status"]="OUTPUT_PARITY"
+          (root/"execution.json").write_text(json.dumps(results,indent=2))
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+              print("## Correctness smoke checks (not timings)",file=f)
+              for row in results:
+                  print(f"- {Path(row['source']).name}: {row['status']}",file=f)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: llvm-singlesource-code-quality-pilot
+          path: artifacts/
