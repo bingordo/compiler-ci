@@ -145,6 +145,45 @@ jobs:
           printf 'int main() { return 0; }\n' > inferred.c
           tic++ inferred.c -o inferred
           ./inferred
+          cat > opt.c <<'EOF'
+          #ifdef __OPTIMIZE__
+          #define LEVEL 42
+          #else
+          #define LEVEL 41
+          #endif
+          int answer(void) { return LEVEL; }
+          EOF
+          cat > opt.cc <<'EOF'
+          extern "C" int answer(void);
+          #ifdef __OPTIMIZE__
+          #define LEVEL 42
+          #else
+          #define LEVEL 41
+          #endif
+          int main() { return answer() != LEVEL; }
+          EOF
+          for level in -O0 -O -O1 -O2; do
+            expected=42
+            test "$level" != -O0 || expected=41
+            ticc --frontend=edg "$level" -E opt.c -o opt.i
+            grep -Eq "return[[:space:]]+$expected;" opt.i
+            ticc --frontend=edg "$level" -c opt.c -o "opt$level.o" -MD -MF opt.d
+            grep -F opt.c opt.d
+            tic++ "$level" -c opt.cc -o optmain.o
+            c++ "opt$level.o" optmain.o -o opt
+            ./opt
+            ticc --frontend=edg "$level" -S opt.c -o opt.s
+            c++ opt.s optmain.o -o opt
+            ./opt
+          done
+          python3 -c 'from pathlib import Path; assert Path("opt-O1.o").read_bytes() == Path("opt-O2.o").read_bytes()'
+          ticc --frontend=edg -O2 -O0 -E opt.c -o opt.i
+          grep -Eq 'return[[:space:]]+41;' opt.i
+          ticc --frontend=edg -O2 -U__OPTIMIZE__ -E opt.c -o opt.i
+          grep -Eq 'return[[:space:]]+41;' opt.i
+          if ticc --frontend=edg -O3 -c opt.c -o rejected.o; then exit 1; fi
+          test ! -e rejected.o
+          echo 'EDG_GCC_OPTIMIZATION=PASS' >> "$GITHUB_STEP_SUMMARY"
           # Use the actual system headers through the public installed name.
           printf '#include <stdio.h>\nint main(void) { return puts("hello") < 0; }\n' > stdio.c
           ticc stdio.c -o stdio-app
@@ -197,6 +236,17 @@ jobs:
         with:
           ssh-private-key: ${{ secrets.CI_KEY }}
           log-public-key: false
+      - name: Obtain verified GitHub SSH host keys
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Authenticate the metadata request to avoid anonymous API rate limits.
+          # Keep the token scoped to this step; Cargo never receives it.
+          curl --fail --silent --show-error --retry 3 --proto '=https' --tlsv1.2 \
+            --header "Authorization: Bearer $GH_TOKEN" https://api.github.com/meta | \
+            python3 -c 'import json,sys; print("\n".join("github.com "+key for key in json.load(sys.stdin)["ssh_keys"]))' > "$RUNNER_TEMP/github-known-hosts"
+          test -s "$RUNNER_TEMP/github-known-hosts"
       - name: Build/test combined native and EDG driver
         working-directory: compiler
         env:
@@ -204,11 +254,6 @@ jobs:
         run: |
           set -euo pipefail
           export PATH="$HOME/.cargo/bin:$PATH"
-          # The EDG container lacks the hosted runner's known_hosts file.
-          # Use GitHub's authenticated HTTPS metadata, not trust-on-first-use.
-          curl --fail --silent --show-error --proto '=https' --tlsv1.2 https://api.github.com/meta | \
-            python3 -c 'import json,sys; print("\n".join("github.com "+key for key in json.load(sys.stdin)["ssh_keys"]))' > "$RUNNER_TEMP/github-known-hosts"
-          test -s "$RUNNER_TEMP/github-known-hosts"
           export GIT_SSH_COMMAND="ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$RUNNER_TEMP/github-known-hosts"
           cargo test --manifest-path tools/combined-driver/Cargo.toml --bin compiler-edg-driver gcc_adapter::combined::tests -- --nocapture | tee "$RUNNER_TEMP/combined-routing.log"
           grep -Eq 'test result: ok[.] ([2-9]|[1-9][0-9]+) passed; 0 failed' "$RUNNER_TEMP/combined-routing.log"
@@ -230,6 +275,11 @@ jobs:
           ticc -c answer.c main.cc
           tic++ answer.o main.o -o mixed
           ./mixed
+          cp answer.c ./-E
+          ticc --frontend=native -xc -c -o --compose-modules -- -E
+          test -s ./--compose-modules
+          c++ ./--compose-modules main.o -o option-path-app
+          ./option-path-app
           tic++ -xc answer.c -xnone main.cc -o mixed-direct
           ./mixed-direct
           ticc -Werror -c answer.c -o native-default.o
@@ -242,10 +292,20 @@ jobs:
           ticc -O2 --frontend=native -c answer.c -o optimized-native.o
           c++ optimized-native.o main.o -o optimized-native
           ./optimized-native
-          if ticc --frontend=edg -O2 -c answer.c -o rejected.o; then exit 1; fi
+          for level in -O0 -O -O1 -O2; do
+            ticc "$level" answer.c main.cc -o opt-mixed
+            ./opt-mixed
+            ticc --frontend=edg "$level" -c answer.c -o opt-edg.o
+            c++ opt-edg.o main.o -o opt-edg
+            ./opt-edg
+          done
+          ticc --frontend=native -c answer.c -o snapshot.o --dump-ir snapshots
+          test -s snapshots/000_input.ir
+          c++ snapshot.o main.o -o snapshot-app
+          ./snapshot-app
+          if ticc --frontend=edg -c answer.c -o rejected.o --dump-ir rejected-dumps; then exit 1; fi
           test ! -e rejected.o
-          if ticc --frontend=edg -O2 -E answer.c -o rejected.i; then exit 1; fi
-          test ! -e rejected.i
+          test ! -e rejected-dumps
           if ticc --frontend=edg -Werror -c answer.c -o rejected.o; then exit 1; fi
           test ! -e rejected.o
           if ticc --frontend=native -c main.cc -o rejected.o; then exit 1; fi
@@ -260,6 +320,28 @@ jobs:
             grep -F 'inc/value.h' "$frontend.d"
             gcc "$frontend-deps.o" -o "$frontend-app"
             "./$frontend-app"
+          done
+          # Both frontends consume the same ordered CPP policy, with GCC as runtime oracle.
+          printf '#define FORCED 30\n' > forced.h
+          printf '#define MACRO 5\n' > defs.h
+          printf '#include "value.h"\nint main(void) { return FORCED+MACRO+VALUE != EXPECTED; }\n' > ordered.c
+          gcc -Iinc -include forced.h -imacros defs.h -DVALUE=0 -UVALUE -DVALUE=7 -DEXPECTED=42 ordered.c -o ordered-gcc
+          ./ordered-gcc
+          for frontend in native edg; do
+            ticc --frontend="$frontend" -I inc -include forced.h -imacros defs.h -D VALUE=0 -U VALUE -D VALUE=7 -D EXPECTED=42 ordered.c -o "$frontend-separated"
+            "./$frontend-separated"
+            ticc --frontend="$frontend" -Iinc -includeforced.h -imacrosdefs.h -DVALUE=0 -UVALUE -DVALUE=7 -DEXPECTED=42 ordered.c -o "$frontend-joined"
+            "./$frontend-joined"
+          done
+          # Verify a function-like definition after -U and a final -U of another macro.
+          printf '#ifdef REMOVED\n#error REMOVED must be undefined\n#endif\nint main(void) { return FUNCTION(41) != 42; }\n' > macro.c
+          gcc -UFUNCTION '-DFUNCTION(x)=((x)+1)' -DREMOVED=1 -UREMOVED macro.c -o macro-gcc
+          ./macro-gcc
+          for frontend in native edg; do
+            ticc --frontend="$frontend" -UFUNCTION '-DFUNCTION(x)=((x)+1)' -DREMOVED=1 -UREMOVED -E macro.c -o "$frontend-macro.i"
+            grep -F '41' "$frontend-macro.i"
+            ticc --frontend="$frontend" -UFUNCTION '-DFUNCTION(x)=((x)+1)' -DREMOVED=1 -UREMOVED macro.c -o "$frontend-macro"
+            "./$frontend-macro"
           done
           rm -f answer.o main.o
           if ticc -fPIC -c answer.c main.cc; then exit 1; fi
