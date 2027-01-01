@@ -1,0 +1,152 @@
+name: CHStone C benchmark comparison
+on:
+  workflow_dispatch:
+    inputs:
+      compiler_sha:
+        description: Exact compiler commit SHA supporting --static-only
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  comparison:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      REQUESTED_COMPILER_SHA: ${{ inputs.compiler_sha }}
+    steps:
+      - name: Validate compiler pin
+        run: '[[ "$REQUESTED_COMPILER_SHA" =~ ^[0-9a-f]{40}$ ]]'
+      - uses: actions/checkout@v4
+        with:
+          repository: bingordo/compiler
+          ref: ${{ env.REQUESTED_COMPILER_SHA }}
+          path: compiler
+          ssh-key: ${{ secrets.CI_KEY }}
+          persist-credentials: false
+      - uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.CI_KEY }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: compiler -> target
+      - name: Build production driver
+        run: cargo build --manifest-path compiler/Cargo.toml -p compiler --bin ticc
+      - name: Fetch upstream benchmark revision
+        run: |
+          set -euo pipefail
+          mkdir artifacts
+          git init chstone
+          git -C chstone remote add origin https://github.com/ferrandi/CHStone.git
+          git -C chstone fetch --depth=1 origin a5b1d4a5276ebbf042296467e28ad0c763cf7f3b
+          git -C chstone checkout --detach FETCH_HEAD
+          test "$(git -C chstone rev-parse HEAD)" = a5b1d4a5276ebbf042296467e28ad0c763cf7f3b
+          test "$(git -C compiler rev-parse HEAD)" = "$REQUESTED_COMPILER_SHA"
+          { git -C compiler rev-parse HEAD; git -C chstone rev-parse HEAD; gcc --version; } > artifacts/provenance.txt
+      - name: Compare CHStone objects and execute upstream self-checks
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, shlex, subprocess, sys
+          root=pathlib.Path.cwd()
+          upstream=root/"chstone"
+          out=root/"artifacts"
+          driver=root/"compiler/target/debug/ticc"
+          cases={"adpcm":"adpcm.c","aes":"aes.c","blowfish":"bf.c","dfadd":"dfadd.c","dfdiv":"dfdiv.c","dfmul":"dfmul.c","dfsin":"dfsin.c","gsm":"gsm.c","jpeg":"main.c","mips":"mips.c","motion":"mpeg2.c","sha":"sha_driver.c"}
+          def sha(p):
+              return hashlib.sha256(p.read_bytes()).hexdigest()
+          def launch(cmd,cwd,log,limit=120,env=None):
+              with log.open("wb") as stdout,log.with_suffix(".err").open("wb") as stderr:
+                  try:
+                      return subprocess.run(cmd,cwd=cwd,stdin=subprocess.DEVNULL,stdout=stdout,stderr=stderr,timeout=limit,env=env).returncode
+                  except subprocess.TimeoutExpired:
+                      return "TIMEOUT"
+          # Upstream HLS recipes build exactly one TU per program, including
+          # its helper .c files textually, rename main, and link common/tb.c.
+          # Keep original copyright notices in the pinned checkout; no vendoring.
+          manifest={str(p.relative_to(upstream)):sha(p) for p in sorted(upstream.rglob("*")) if p.is_file() and ".git" not in p.relative_to(upstream).parts}
+          (out/"upstream-hashes.json").write_text(json.dumps(manifest,indent=2))
+          harness=out/"tb.o"
+          assert launch(["gcc","-O2","-g0","-c",str(upstream/"common/tb.c"),"-o",str(harness)],root,out/"harness.log")==0
+          rows=[]
+          for name,entry in cases.items():
+              src=upstream/name/entry
+              assert f"add_files {entry} -cflags \"-Dmain=chstone_main\"" in (src.parent/"hls.tcl").read_text()
+              dest=out/name
+              dest.mkdir()
+              ref=["timeout","90","gcc","-O2","-g0","-std=gnu17","-fcf-protection=none","-Dmain=chstone_main","-c","{src}","-o","{out}"]
+              cand=["timeout","90",str(driver),"-O2","-g0","-Dmain=chstone_main","-c","{src}","-o","{out}"]
+              row={"name":name,"source":str(src.relative_to(upstream)),"source_sha256":sha(src),"reference":ref,"candidate":cand}
+              rows.append(row)
+              rc=launch([sys.executable,str(root/"compiler/tools/code-quality/compare.py"),str(src),"--static-only","--output",str(dest),"--reference",shlex.join(ref),"--candidate",shlex.join(cand)],root,dest/"compare.log",200)
+              if not (dest/"reference.o").is_file() and rc!="TIMEOUT":
+                  row["candidate_after_reference_failure"]=launch([x.replace("{src}",str(src)).replace("{out}",str(dest/"candidate.o")) for x in cand],root,dest/"candidate-only.log")
+              r=(dest/"reference.o").is_file()
+              c=(dest/"candidate.o").is_file()
+              if rc=="TIMEOUT":
+                  row["status"]="COMPARISON_TIMEOUT"
+              elif not r:
+                  row["status"]="REFERENCE_FAILURE_CANDIDATE_OK" if c else "BOTH_BUILD_FAILURE"
+              elif not c:
+                  row["status"]="CANDIDATE_BUILD_FAILURE" if (dest/"reference.asm").is_file() else "COMPARISON_ERROR"
+              elif rc or not (dest/"report.json").is_file():
+                  row["status"]="COMPARISON_ERROR"
+              else:
+                  report=json.loads((dest/"report.json").read_text())
+                  assert report["mode"]=="static"
+                  row["totals"]=report["totals"]
+                  row["status"]="COMPARED"
+              for side in ("reference","candidate"):
+                  obj=dest/(side+".o")
+                  if not obj.is_file():
+                      continue
+                  if launch(["objdump","-drw",str(obj)],root,dest/(side+".reloc.asm"))!=0:
+                      row["status"]="COMPARISON_ERROR"
+                  exe=dest/(side+".exe")
+                  row[side+"_link"]=launch(["gcc","-no-pie",str(obj),str(harness),"-lm","-o",str(exe)],root,dest/(side+".link.log"))
+                  if row[side+"_link"]==0:
+                      cwd=dest/side
+                      cwd.mkdir()
+                      env={"PATH":"/usr/bin:/bin","LC_ALL":"C","TZ":"UTC","HOME":str(cwd)}
+                      row[side+"_exit"]=launch([str(exe)],cwd,cwd/"stdout.log",30,env)
+                      row[side+"_stdout"]=sha(cwd/"stdout.log")
+                      row[side+"_stderr"]=sha(cwd/"stdout.err")
+                      # A zero exit alone can hide a nonzero self-check count
+                      # truncated to eight bits. Require literal final zero.
+                      lines=(cwd/"stdout.log").read_text(errors="replace").split()
+                      row[side+"_selfcheck"]=bool(lines) and lines[-1]=="0"
+                  # Preserve raw logs/disassembly; avoid redistributing binary
+                  # artifacts of third-party code with per-program licenses.
+                  exe.unlink(missing_ok=True)
+                  obj.unlink(missing_ok=True)
+              if row["status"]=="COMPARED":
+                  if row.get("reference_link")!=0:
+                      row["execution"]="REFERENCE_LINK_FAILURE"
+                  elif row.get("reference_exit")!=0 or not row.get("reference_selfcheck"):
+                      row["execution"]="REFERENCE_SELF_CHECK_FAILURE"
+                  elif row.get("candidate_link")!=0:
+                      row["execution"]="CANDIDATE_LINK_FAILURE"
+                  elif row.get("candidate_exit")!=0 or not row.get("candidate_selfcheck"):
+                      row["execution"]="CANDIDATE_SELF_CHECK_FAILURE"
+                  elif any(row["reference_"+k]!=row["candidate_"+k] for k in ("stdout","stderr")):
+                      row["execution"]="OUTPUT_MISMATCH"
+                  else:
+                      row["execution"]="OUTPUT_PARITY"
+              (out/"results.json").write_text(json.dumps(rows,indent=2))
+          harness.unlink()
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+              for row in rows:
+                  print(row["name"],row["status"],row.get("totals"),row.get("execution"),file=f)
+          if any(r["status"] in {"COMPARISON_ERROR","COMPARISON_TIMEOUT"} for r in rows) or not any("totals" in r for r in rows):
+              raise SystemExit("comparison infrastructure failure or no comparable objects")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: chstone-quality
+          path: |
+            artifacts/**/*.json
+            artifacts/**/*.txt
+            artifacts/**/*.asm
+            artifacts/**/*.log
+            artifacts/**/*.err
